@@ -24,6 +24,7 @@ from typing import Any
 
 import numpy as np
 
+from trackflow._accel import native_module
 from trackflow.tracker import (
     SparseOpticalFlowCMC,
     XywhKalmanFilter,
@@ -384,6 +385,45 @@ class NonLinearTracker:
         self.duplicate_iou = float(duplicate_iou)
         self.min_confirm_hits = int(min_confirm_hits)
         self.embedding_min_confidence: float | None = self.track_high_thresh
+        self._native: Any = None
+        if type(self) is NonLinearTracker:
+            native = native_module()
+            if native is not None:
+                self._native = native.NativeNonLinearTracker(
+                    self.track_high_thresh,
+                    self.track_low_thresh,
+                    self.new_track_thresh,
+                    self.track_buffer,
+                    self.iou_buffer,
+                    self.vel_damp,
+                    self.delta_t,
+                    self.inertia,
+                    self.bank_size,
+                    self.clean_ovl_thresh,
+                    self.emb_weight,
+                    self.softmax_temp,
+                    self.null_std,
+                    self.margin_weight,
+                    self.ema_blend,
+                    self.occ_exp_max,
+                    self.occ_exp_rate,
+                    self.active_iou_gate,
+                    self.lost_iou_gate,
+                    self.reid_active_iou_gate,
+                    self.reid_rescue_z,
+                    self.reid_rescue_margin,
+                    self.reid_rescue_max_disp,
+                    self.active_low_iou,
+                    self.lost_low_max_tsu,
+                    self.lost_low_iou,
+                    self.lost_low_conf,
+                    self.stage2_min_rel_height,
+                    self.stage2_high_frac,
+                    self.tai_iou_thresh,
+                    self.spawn_overlap_thresh,
+                    self.duplicate_iou,
+                    self.min_confirm_hits,
+                )
         self.reset()
 
     def reset(self) -> None:
@@ -397,6 +437,8 @@ class NonLinearTracker:
         self._bg_count: float = 10.0
         self._bg_mean: float = 0.55
         self._bg_m2: float = 10.0 * (0.12**2)
+        if self._native is not None:
+            self._native.reset()
 
     def _update_bg_stats(
         self,
@@ -735,6 +777,18 @@ class NonLinearTracker:
         frame_bgr: np.ndarray | None = None,
     ) -> list[Track]:
         """Advance the tracker by one frame and return confirmed tracks observed this frame."""
+        if self._native is not None:
+            self.last_cmc_warp = None
+            warp: np.ndarray | None = None
+            if self._cmc is not None:
+                if frame_bgr is None:
+                    self._cmc = SparseOpticalFlowCMC(drop_foreground_flow=True)
+                else:
+                    warp = self._cmc.estimate(frame_bgr, _boxes(detections))
+                    self.last_cmc_warp = warp
+            outputs, events = self._native.update(detections, self.iou_buffer, warp)
+            self.last_events = events
+            return outputs
         self._frame_id += 1
         events: list[dict[str, Any]] = []
 
@@ -1042,6 +1096,8 @@ class NonLinearTracker:
 
     def coasting_tracks(self, max_frames: int = 3) -> list[Track]:
         """Confirmed tracks missed for at most ``max_frames`` frames, at their predicted position."""
+        if self._native is not None:
+            return self._native.coasting_tracks(max_frames)
         out = [
             t.to_track(coasting=True)
             for t in self._tracks

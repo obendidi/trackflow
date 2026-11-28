@@ -12,6 +12,7 @@ from typing import Any
 
 import numpy as np
 
+from trackflow._accel import native_module
 from trackflow.tracker import (
     SparseOpticalFlowCMC,
     _assign,
@@ -236,12 +237,34 @@ class OcSortTracker(_SortStyleTracker):
         self.use_cmc = bool(use_cmc)
         # Buffered IoU for the first association (see iou_buffer_for_interval).
         self.iou_buffer = float(iou_buffer)
+        self._native: Any = None
         super().__init__(max_age=max_age, min_hits=min_hits)
+        if type(self) is OcSortTracker:
+            native = native_module()
+            if native is not None:
+                self._native = native.NativeOcSortTracker(
+                    self.det_thresh,
+                    self.new_track_thresh,
+                    self.low_thresh,
+                    self.iou_threshold,
+                    self.track_buffer,
+                    self.min_hits,
+                    self.delta_t,
+                    self.inertia,
+                    self.use_byte,
+                )
 
     def reset(self) -> None:
         super().reset()
         self._cmc = SparseOpticalFlowCMC() if self.use_cmc else None
         self.last_cmc_warp: np.ndarray | None = None
+        if self._native is not None:
+            self._native.reset()
+
+    def coasting_tracks(self, max_frames: int = 3) -> list[Track]:
+        if self._native is not None:
+            return self._native.coasting_tracks(max_frames)
+        return super().coasting_tracks(max_frames)
 
     def _compensate(self, frame: np.ndarray, detections: list[Detection]) -> None:
         assert self._cmc is not None
@@ -286,6 +309,18 @@ class OcSortTracker(_SortStyleTracker):
         frame_bgr: np.ndarray | None = None,
     ) -> list[Track]:
         """Advance the tracker by one frame and return the tracks reported on it."""
+        if self._native is not None:
+            self.last_cmc_warp = None
+            warp: np.ndarray | None = None
+            if self._cmc is not None:
+                if frame_bgr is None:
+                    self._cmc = SparseOpticalFlowCMC()
+                else:
+                    warp = self._cmc.estimate(frame_bgr, _boxes(detections))
+                    self.last_cmc_warp = warp
+            outputs, events = self._native.update(detections, self.iou_buffer, warp)
+            self.last_events = events
+            return outputs
         self._frame_id += 1
         events: list[dict[str, Any]] = []
         self.last_cmc_warp = None

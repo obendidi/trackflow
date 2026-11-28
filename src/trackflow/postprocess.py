@@ -17,6 +17,8 @@ import numpy as np
 from scipy.ndimage import gaussian_filter1d
 from scipy.optimize import linear_sum_assignment
 
+from trackflow._accel import native_module
+
 # Stage 3 gap interpolation gates.
 _INTERP_MAX_GAP_S = 20.0 / 30.0  # longest filled gap without strong Re-ID verification, seconds
 _INTERP_REID_MAX_GAP_S = 36.0 / 30.0  # extended gap when sequence-calibrated Re-ID confirms identity
@@ -175,6 +177,9 @@ def _compute_frame_overlaps(
     boxes: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, dict[tuple[int, int], list[tuple[int, float]]]]:
     """Compute per-observation max IoA, max IoU, and pairwise overlap frames (IoU >= 0.20)."""
+    native = native_module()
+    if native is not None:
+        return native.compute_frame_overlaps(frames, tids, boxes)
     n = len(frames)
     max_ioa = np.zeros(n, dtype=np.float64)
     max_iou = np.zeros(n, dtype=np.float64)

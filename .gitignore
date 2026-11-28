@@ -14,6 +14,12 @@ _site/
 .coverage
 htmlcov/
 
+# Rust / native extension build artifacts
+target/
+src/trackflow/_native*.so
+src/trackflow/_native*.pyd
+src/trackflow/_native*.dylib
+
 # Local run outputs & media
 runs/
 outputs/

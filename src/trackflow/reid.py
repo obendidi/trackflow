@@ -21,6 +21,7 @@ import cv2
 import numpy as np
 from tokenizers import Tokenizer
 
+from trackflow._accel import native_module
 from trackflow.detector import create_onnx_session
 from trackflow.models import (
     REID_REGISTRY,
@@ -45,6 +46,8 @@ _IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 _IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 _IMAGENET_MEAN_RGB_255 = (0.485 * 255.0, 0.456 * 255.0, 0.406 * 255.0)
 _IMAGENET_INV_STD = (1.0 / _IMAGENET_STD).reshape(1, 3, 1, 1).astype(np.float32)
+_IMAGENET_SCALE_TUPLE = tuple(float(1.0 / (255.0 * s)) for s in _IMAGENET_STD)
+_IMAGENET_BIAS_TUPLE = tuple(float(-m / s) for m, s in zip(_IMAGENET_MEAN, _IMAGENET_STD, strict=True))
 # Fixed padded batch size for OSNet on CoreML and TensorRT so the engine compiles once per
 # session instead of stalling on dynamic per-frame crowd counts.
 _STATIC_OSNET_BATCH = 8
@@ -125,9 +128,20 @@ class ReidEmbedder:
             if active_provider in ("CoreMLExecutionProvider", "TensorrtExecutionProvider"):
                 self._static_batch = _STATIC_OSNET_BATCH
 
-    def _preprocess_batch(self, crops_bgr: list[np.ndarray]) -> np.ndarray:
+    def _preprocess_batch(
+        self, crops_bgr: list[np.ndarray], *, out_buf: np.ndarray | None = None
+    ) -> np.ndarray:
         """Convert a non-empty list of BGR uint8 crops to an NCHW float32 ImageNet batch."""
         h, w = self._input_hw
+        native = native_module()
+        if native is not None:
+            resized = [
+                c if c.shape[:2] == (h, w) else cv2.resize(c, (w, h), interpolation=cv2.INTER_LINEAR)
+                for c in crops_bgr
+            ]
+            return native.bgr_batch_to_nchw_f32(
+                resized, _IMAGENET_SCALE_TUPLE, _IMAGENET_BIAS_TUPLE, out_buf
+            )
         # cv2.dnn.blobFromImages(..., swapRB=True) swaps mean[0]/mean[2] internally,
         # so pass ImageNet mean in RGB order scaled to [0, 255].
         blob = cv2.dnn.blobFromImages(
@@ -139,6 +153,9 @@ class ReidEmbedder:
             crop=False,
         )
         blob *= _IMAGENET_INV_STD
+        if out_buf is not None:
+            out_buf[: len(crops_bgr)] = blob
+            return out_buf
         return blob
 
     def _preprocess(self, crop_bgr: np.ndarray) -> np.ndarray:
@@ -168,7 +185,7 @@ class ReidEmbedder:
         for start in range(0, len(valid), bs):
             chunk = valid[start : start + bs]
             m = len(chunk)
-            buf[:m] = self._preprocess_batch([crops[idx] for idx in chunk])  # type: ignore[misc]
+            self._preprocess_batch([crops[idx] for idx in chunk], out_buf=buf)  # type: ignore[misc]
             if m < bs:
                 buf[m:] = 0.0
             embs = self._sess.run(None, {self._input_name: buf})[0]

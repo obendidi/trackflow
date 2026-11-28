@@ -13,6 +13,7 @@ from typing import Any
 
 import numpy as np
 
+from trackflow._accel import native_module
 from trackflow.tracker import (
     SparseOpticalFlowCMC,
     XywhKalmanFilter,
@@ -143,12 +144,35 @@ class BoostTracker(_SortStyleTracker):
         self.iou_buffer = float(iou_buffer)
         # Keep embeddings available down to low-confidence detections.
         self.embedding_min_confidence = min(0.20, self.det_thresh)
+        self._native: Any = None
         super().__init__(max_age=max_age, min_hits=min_hits)
+        if type(self) is BoostTracker:
+            native = native_module()
+            if native is not None:
+                self._native = native.NativeBoostTracker(
+                    self.det_thresh,
+                    self.new_track_thresh,
+                    self.iou_threshold,
+                    self.track_buffer,
+                    self.min_hits,
+                    self.lambda_iou,
+                    self.lambda_mhd,
+                    self.lambda_shape,
+                    self.dlo_boost,
+                    self.duo_boost,
+                )
 
     def reset(self) -> None:
         super().reset()
         self._cmc = SparseOpticalFlowCMC() if self.use_cmc else None
         self.last_cmc_warp: np.ndarray | None = None
+        if self._native is not None:
+            self._native.reset()
+
+    def coasting_tracks(self, max_frames: int = 3) -> list[Track]:
+        if self._native is not None:
+            return self._native.coasting_tracks(max_frames)
+        return super().coasting_tracks(max_frames)
 
     def _predict(self) -> None:
         for tr in self._tracks:
@@ -299,6 +323,15 @@ class BoostTracker(_SortStyleTracker):
         frame_bgr: np.ndarray | None = None,
     ) -> list[Track]:
         """Advance the tracker by one frame and return the tracks reported on it."""
+        if self._native is not None:
+            self.last_cmc_warp = None
+            warp: np.ndarray | None = None
+            if self._cmc is not None and frame_bgr is not None:
+                warp = self._cmc.estimate(frame_bgr, _boxes(detections))
+                self.last_cmc_warp = warp
+            outputs, events = self._native.update(detections, self.iou_buffer, warp)
+            self.last_events = events
+            return outputs
         self._frame_id += 1
         events: list[dict[str, Any]] = []
         self.last_cmc_warp = None
