@@ -120,7 +120,7 @@ checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 
 [[package]]
 name = "trackflow-native"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "pyo3",
 ]
