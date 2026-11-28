@@ -112,20 +112,35 @@ def render_variant_pyproject(base_text: str, variant: str) -> str:
     return text
 
 
-def build_variant(variant: str, out_dir: Path, *, sdist: bool = False) -> list[Path]:
-    """Build a single variant wheel (and optionally sdist) into ``out_dir``."""
+def stage_variant(variant: str, stage: Path) -> None:
+    """Populate ``stage`` with the variant manifest plus Python and Rust sources."""
     base_text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     variant_toml = render_variant_pyproject(base_text, variant)
+    stage.mkdir(parents=True, exist_ok=True)
+    (stage / "pyproject.toml").write_text(variant_toml, encoding="utf-8")
+    shutil.copy2(ROOT / "README.md", stage / "README.md")
+    shutil.copy2(ROOT / "LICENSE", stage / "LICENSE")
+    shutil.copy2(ROOT / "Cargo.toml", stage / "Cargo.toml")
+    cargo_lock = ROOT / "Cargo.lock"
+    if cargo_lock.is_file():
+        shutil.copy2(cargo_lock, stage / "Cargo.lock")
+    shutil.copytree(ROOT / "src", stage / "src", dirs_exist_ok=True)
+    shutil.copytree(ROOT / "rust", stage / "rust", dirs_exist_ok=True)
+
+
+def build_variant(
+    variant: str, out_dir: Path, *, sdist: bool = False, sdist_only: bool = False
+) -> list[Path]:
+    """Build a single variant wheel (and optionally sdist) into ``out_dir``."""
     out_dir.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(prefix=f"trackflow-{variant}-") as tmp:
         stage = Path(tmp)
-        (stage / "pyproject.toml").write_text(variant_toml, encoding="utf-8")
-        shutil.copy2(ROOT / "README.md", stage / "README.md")
-        shutil.copy2(ROOT / "LICENSE", stage / "LICENSE")
-        shutil.copytree(ROOT / "src", stage / "src")
+        stage_variant(variant, stage)
         cmd = ["uv", "build", str(stage), "--out-dir", str(out_dir)]
-        if not sdist:
+        if sdist_only:
+            cmd.append("--sdist")
+        elif not sdist:
             cmd.append("--wheel")
         before = set(out_dir.iterdir())
         subprocess.run(cmd, check=True)
@@ -148,10 +163,27 @@ def main() -> None:
         help="Destination directory for built wheels/sdists.",
     )
     parser.add_argument("--sdist", action="store_true", help="Also build source distributions.")
+    parser.add_argument(
+        "--sdist-only", action="store_true", help="Build only source distributions (no wheels)."
+    )
+    parser.add_argument(
+        "--stage-dir",
+        type=Path,
+        default=None,
+        help="Stage variant sources into <stage-dir>/<variant> without running uv build.",
+    )
     args = parser.parse_args()
 
-    for variant in [v.strip() for v in args.variants.split(",") if v.strip()]:
-        built = build_variant(variant, args.out_dir, sdist=args.sdist)
+    variants = [v.strip() for v in args.variants.split(",") if v.strip()]
+    if args.stage_dir is not None:
+        for variant in variants:
+            target = args.stage_dir / variant
+            stage_variant(variant, target)
+            print(f"[stage:{variant}] {target}")
+        return
+
+    for variant in variants:
+        built = build_variant(variant, args.out_dir, sdist=args.sdist, sdist_only=args.sdist_only)
         for path in built:
             print(f"[{variant}] {path}")
 

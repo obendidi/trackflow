@@ -21,6 +21,7 @@ import cv2
 import numpy as np
 import onnxruntime as ort
 
+from trackflow._accel import native_module
 from trackflow.models import MODEL_REGISTRY, Precision, resolve_detector_artifacts
 from trackflow.types import Detection
 
@@ -459,6 +460,19 @@ def postprocess_detr_outputs(
     softmax: bool = False,
 ) -> list[Detection]:
     """Convert DETR/RT-DETR/D-FINE/RF-DETR raw logits + normalized cxcywh boxes into Detections."""
+    native = native_module()
+    if native is not None:
+        return native.postprocess_detr_outputs(
+            logits,
+            pred_boxes,
+            orig_hw,
+            id2label,
+            threshold,
+            allowed_classes,
+            max_detections,
+            nms_iou,
+            softmax,
+        )
     # Squeeze batch dimension [1, N, C] -> [N, C]
     if logits.ndim == 3:
         logits = logits[0]
@@ -669,6 +683,35 @@ class OnnxDetrDetector:
     def preprocess(self, frame_bgr: np.ndarray) -> np.ndarray:
         """Convert OpenCV BGR uint8 frame to NCHW float tensor."""
         target_h, target_w = self.input_hw
+        native = native_module()
+        if native is not None:
+            resized = (
+                frame_bgr
+                if frame_bgr.shape[:2] == (target_h, target_w)
+                else cv2.resize(frame_bgr, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+            )
+            base_scale = (1.0 / 255.0) if self.do_rescale else 1.0
+            if self.do_normalize:
+                mean_rgb = self.mean.reshape(3)
+                std_rgb = self.std.reshape(3)
+                scale_t = (
+                    float(base_scale / std_rgb[0]),
+                    float(base_scale / std_rgb[1]),
+                    float(base_scale / std_rgb[2]),
+                )
+                bias_t = (
+                    float(-mean_rgb[0] / std_rgb[0]),
+                    float(-mean_rgb[1] / std_rgb[1]),
+                    float(-mean_rgb[2] / std_rgb[2]),
+                )
+            else:
+                scale_t = (base_scale, base_scale, base_scale)
+                bias_t = (0.0, 0.0, 0.0)
+            blob = native.bgr_to_nchw_f32(resized, scale_t, bias_t)
+            if self.input_dtype != np.float32:
+                return np.ascontiguousarray(blob, dtype=self.input_dtype)
+            return blob
+
         scale = (1.0 / 255.0) if self.do_rescale else 1.0
         if self.do_normalize:
             mean_rgb = self.mean.reshape(3)

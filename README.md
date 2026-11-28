@@ -64,6 +64,33 @@ Measured on an isolated venv (system CUDA/TRT paths stripped, proving zero-confi
 
 </details>
 
+<details>
+<summary>Native Rust core &amp; version speed comparison (bundled by default in CPU, CUDA, and TensorRT wheels)</summary>
+
+All three packages (`trackflow-python`, `trackflow-python-cuda`, and `trackflow-python-tensorrt`) bundle the compiled `trackflow._native` Rust extension (`abi3-py310`, zero extra packages or flags required). Cutting host-side preprocessing, DETR postprocessing, Re-ID crop batching, and multi-object tracking from `~6–10 ms/frame` down to `<1–2 ms/frame` keeps the CPU out of the way on CPU/CoreML runs and removes the host bottleneck on high-FPS CUDA and TensorRT GPUs. Set `TRACKFLOW_BACKEND=python` to force the pure-Python reference path, or check the active backend with `trackflow info`.
+
+Measured interleaved on Apple M4 Pro (`OMP_NUM_THREADS=4`, 1080p inputs & 1,203 crowded `MOT20-03` frames, no-CMC pure engine time, `0` ID diffs across all 5 trackers):
+
+| Component / Tracker | `v0.6.1` *(NumPy/SciPy)* | Pure-Python + OpenCV (`#148`) | **Rust default (`_native`)** | Speedup vs `v0.6.1` | Parity |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| `detector.preprocess` (`norm=False`, 1080p) | `0.888 ms/f` | `0.414 ms/f` | **`0.308 ms/f`** | **2.9x** | `0.0` diff |
+| `detector.preprocess` (`norm=True`, 1080p) | `3.425 ms/f` | `0.479 ms/f` | **`0.304 ms/f`** | **11.3x** | `4.77e-7` |
+| `ReidEmbedder` crop prep *(16 crops)* | `4.183 ms/f` | `0.960 ms/f` | **`0.587 ms/f`** | **7.1x** | `0.0` diff |
+| `postprocess_detr_outputs` *(300×80)* | `0.197 ms/f` | `0.167 ms/f` | **`0.040 ms/f`** | **4.9x** | `0.0` box diff |
+| `bytetrack` *(MOT20-03, 1,203f)* | `0.911 ms/f` | `0.878 ms/f` | **`0.079 ms/f`** *(12,671 FPS)* | **11.5x** | `0` ID diffs |
+| `botsort` *(MOT20-03, 1,203f)* | `0.872 ms/f` | `0.841 ms/f` | **`0.092 ms/f`** *(10,906 FPS)* | **9.5x** | `0` ID diffs |
+| `botsort + osnet` *(MOT20-03, 1,203f)* | `1.204 ms/f` | `1.201 ms/f` | **`0.151 ms/f`** *(6,626 FPS)* | **8.0x** | `0` ID diffs |
+| `ocsort` *(MOT20-03, 1,203f)* | `0.949 ms/f` | `0.916 ms/f` | **`0.058 ms/f`** *(17,174 FPS)* | **16.3x** | `0` ID diffs |
+| `boosttrack` *(MOT20-03, 1,203f)* | `1.280 ms/f` | `1.218 ms/f` | **`0.093 ms/f`** *(10,750 FPS)* | **13.8x** | `0` ID diffs |
+| `boosttrack + osnet` *(MOT20-03, 1,203f)* | `1.608 ms/f` | `1.466 ms/f` | **`0.181 ms/f`** *(5,529 FPS)* | **8.9x** | `0` ID diffs |
+| `nltrack` *(MOT20-03, 1,203f)* | — | `1.579 ms/f` | **`0.137 ms/f`** *(7,301 FPS)* | **11.5x** *(vs `#148`)* | `0` ID diffs |
+| `nltrack + osnet` *(MOT20-03, 1,203f)* | — | `2.277 ms/f` | **`0.962 ms/f`** *(1,039 FPS)* | **2.4x** *(vs `#148`)* | `0` ID diffs |
+| `postprocess_records` *(68.9k rows)* | — | `982.3 ms` | **`885.8 ms`** | **1.11x** *(vs `#148`)* | bit-exact |
+
+Reproduce Python vs. Rust timings on your own CPU/CUDA/TensorRT machine with `uv run python scripts/bench_rust_vs_python.py`.
+
+</details>
+
 ## Usage
 
 ### Tracking and exports

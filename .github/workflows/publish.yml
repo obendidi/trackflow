@@ -1,9 +1,10 @@
 name: Publish
 
-# Releasing: bump the version in pyproject.toml and src/trackflow/__init__.py, move the
-# Unreleased notes in CHANGELOG.md under a new "## [X.Y.Z] - date" heading, merge, then push
+# Releasing: bump the version in pyproject.toml, Cargo.toml, and src/trackflow/__init__.py, move
+# the Unreleased notes in CHANGELOG.md under a new "## [X.Y.Z] - date" heading, merge, then push
 # an annotated tag vX.Y.Z on main. This workflow checks the tag against the version and the
-# changelog, publishes to PyPI, and creates the GitHub release with that version's notes.
+# changelog, builds native Rust abi3 wheels across Linux/macOS/Windows for CPU, CUDA, and TensorRT
+# packages, publishes to PyPI, and creates the GitHub release with that version's notes.
 
 on:
   push:
@@ -12,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish (e.g. v0.6.1)"
+        description: "Release tag to publish (e.g. v0.7.0)"
         required: true
         type: string
 
@@ -21,7 +22,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
+  sdist:
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -36,16 +37,18 @@ jobs:
           python3 scripts/release_notes.py "$TAG" > release-notes.md
           echo "previous=$(python3 scripts/release_notes.py --previous "$TAG")" >> "$GITHUB_OUTPUT"
         id: notes
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
       - name: Install uv
         uses: astral-sh/setup-uv@v5
-      - name: Build distributions (CPU, CUDA, TensorRT)
+      - name: Build source distributions (CPU, CUDA, TensorRT)
         run: |
-          python3 scripts/build_variants.py --variants cpu --sdist --out-dir dist/cpu
-          python3 scripts/build_variants.py --variants cuda --sdist --out-dir dist/cuda
-          python3 scripts/build_variants.py --variants tensorrt --sdist --out-dir dist/tensorrt
+          python3 scripts/build_variants.py --variants cpu --sdist-only --out-dir dist/cpu
+          python3 scripts/build_variants.py --variants cuda --sdist-only --out-dir dist/cuda
+          python3 scripts/build_variants.py --variants tensorrt --sdist-only --out-dir dist/tensorrt
       - uses: actions/upload-artifact@v4
         with:
-          name: dist
+          name: dist-sdist
           path: dist/
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
@@ -55,8 +58,56 @@ jobs:
     outputs:
       previous: ${{ steps.notes.outputs.previous }}
 
+  wheels:
+    needs: sdist
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, arch: x86_64, manylinux: "2_28", variants: "cpu,cuda,tensorrt"}
+          - {os: macos-15, arch: aarch64, manylinux: "", variants: "cpu"}
+          - {os: windows-latest, arch: x64, manylinux: "", variants: "cpu,cuda,tensorrt"}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Stage variant manifests
+        run: python3 scripts/build_variants.py --variants "${{ matrix.variants }}" --stage-dir stage
+      - name: Build CPU wheel (trackflow-python)
+        if: contains(matrix.variants, 'cpu')
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.arch }}
+          working-directory: stage/cpu
+          manylinux: ${{ matrix.manylinux }}
+          args: --release --out ../../dist/cpu
+      - name: Build CUDA wheel (trackflow-python-cuda)
+        if: contains(matrix.variants, 'cuda')
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.arch }}
+          working-directory: stage/cuda
+          manylinux: ${{ matrix.manylinux }}
+          args: --release --out ../../dist/cuda
+      - name: Build TensorRT wheel (trackflow-python-tensorrt)
+        if: contains(matrix.variants, 'tensorrt')
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.arch }}
+          working-directory: stage/tensorrt
+          manylinux: ${{ matrix.manylinux }}
+          args: --release --out ../../dist/tensorrt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-wheels-${{ matrix.os }}-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+
   pypi:
-    needs: build
+    needs: [sdist, wheels]
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -66,17 +117,17 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: dist
+          pattern: dist-*
           path: dist/
+          merge-multiple: true
       - name: Publish trackflow-python to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist/cpu/
-          # A re-run after a failed release step finds the files already uploaded.
           skip-existing: true
 
   pypi-cuda:
-    needs: build
+    needs: [sdist, wheels]
     runs-on: ubuntu-latest
     environment:
       name: pypi-cuda
@@ -86,8 +137,9 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: dist
+          pattern: dist-*
           path: dist/
+          merge-multiple: true
       - name: Publish trackflow-python-cuda to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
@@ -95,7 +147,7 @@ jobs:
           skip-existing: true
 
   pypi-tensorrt:
-    needs: build
+    needs: [sdist, wheels]
     runs-on: ubuntu-latest
     environment:
       name: pypi-tensorrt
@@ -105,8 +157,9 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: dist
+          pattern: dist-*
           path: dist/
+          merge-multiple: true
       - name: Publish trackflow-python-tensorrt to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
@@ -114,7 +167,7 @@ jobs:
           skip-existing: true
 
   github-release:
-    needs: [build, pypi, pypi-cuda, pypi-tensorrt]
+    needs: [sdist, wheels, pypi, pypi-cuda, pypi-tensorrt]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -122,12 +175,13 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       TAG: ${{ inputs.tag || github.ref_name }}
-      PREVIOUS: ${{ needs.build.outputs.previous }}
+      PREVIOUS: ${{ needs.sdist.outputs.previous }}
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: dist
+          pattern: dist-*
           path: dist/
+          merge-multiple: true
       - uses: actions/download-artifact@v4
         with:
           name: release-notes

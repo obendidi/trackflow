@@ -1,6 +1,6 @@
 [build-system]
-requires = ["hatchling>=1.25"]
-build-backend = "hatchling.build"
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
 
 [project]
 name = "trackflow-python"
@@ -97,8 +97,12 @@ Documentation = "https://obendidi.github.io/trackflow/docs/"
 Repository = "https://github.com/obendidi/trackflow"
 Issues = "https://github.com/obendidi/trackflow/issues"
 
-[tool.hatch.build.targets.wheel]
-packages = ["src/trackflow"]
+[tool.maturin]
+python-source = "src"
+module-name = "trackflow._native"
+features = ["pyo3/extension-module"]
+strip = true
+include = ["LICENSE", "README.md", "Cargo.lock"]
 
 [tool.ruff]
 target-version = "py310"

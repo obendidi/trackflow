@@ -25,6 +25,7 @@ from rich.progress import (
 from rich.table import Table
 
 from trackflow import __version__
+from trackflow._accel import backend_name
 from trackflow.benchmark import (
     LEGACY_2017_BASELINE,
     generate_synthetic_crowd_video,
@@ -665,6 +666,7 @@ def info(
             json.dumps(
                 {
                     "version": __version__,
+                    "native_backend": backend_name(),
                     "python": platform.python_version(),
                     "platform": f"{platform.system()} {platform.machine()}",
                     "onnxruntime": ort.__version__,
@@ -681,6 +683,7 @@ def info(
         return
     table = Table(title="Trackflow Environment Info", show_header=False)
     table.add_row("Trackflow Version", f"[bold cyan]{__version__}[/]")
+    table.add_row("Native Backend", f"[bold green]{backend_name()}[/]")
     table.add_row("Python", platform.python_version())
     table.add_row("Platform", f"{platform.system()} {platform.machine()}")
     if apple_p_cores is not None:

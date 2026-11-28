@@ -34,6 +34,7 @@ def changelog_sections(text: str) -> list[tuple[str, str]]:
 def package_versions() -> dict[str, str]:
     files = {
         "pyproject.toml": r'(?m)^version = "([^"]+)"',
+        "Cargo.toml": r'(?m)^version = "([^"]+)"',
         "src/trackflow/__init__.py": r'(?m)^__version__ = "([^"]+)"',
     }
     found = {}

@@ -20,6 +20,7 @@ import cv2
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
+from trackflow._accel import native_module
 from trackflow.types import Detection, Track
 
 
@@ -33,6 +34,9 @@ class Tracker(Protocol):
 
 def compute_iou_matrix(boxes_a: np.ndarray, boxes_b: np.ndarray) -> np.ndarray:
     """Compute pairwise IoU matrix between two [N, 4] and [M, 4] xyxy arrays (float64)."""
+    native = native_module()
+    if native is not None:
+        return native.compute_iou_matrix(boxes_a, boxes_b)
     boxes_a = np.asarray(boxes_a, dtype=np.float64).reshape(-1, 4)
     boxes_b = np.asarray(boxes_b, dtype=np.float64).reshape(-1, 4)
     if len(boxes_a) == 0 or len(boxes_b) == 0:
@@ -53,6 +57,9 @@ def compute_iou_matrix(boxes_a: np.ndarray, boxes_b: np.ndarray) -> np.ndarray:
 
 def compute_ioa_matrix(boxes_a: np.ndarray, boxes_b: np.ndarray) -> np.ndarray:
     """Fraction of each box in ``boxes_a`` covered by each box in ``boxes_b`` (intersection / area_a)."""
+    native = native_module()
+    if native is not None:
+        return native.compute_ioa_matrix(boxes_a, boxes_b)
     boxes_a = np.asarray(boxes_a, dtype=np.float64).reshape(-1, 4)
     boxes_b = np.asarray(boxes_b, dtype=np.float64).reshape(-1, 4)
     if len(boxes_a) == 0 or len(boxes_b) == 0:
@@ -318,6 +325,9 @@ def compute_hmiou_matrix(
     defaults to the plain IoU of the boxes; pass a soft or buffered IoU of the same pairs to
     modulate that instead.
     """
+    native = native_module()
+    if native is not None:
+        return native.compute_hmiou_matrix(boxes_a, boxes_b, iou)
     a = np.asarray(boxes_a, dtype=np.float64).reshape(-1, 4)
     b = np.asarray(boxes_b, dtype=np.float64).reshape(-1, 4)
     if iou is None:
@@ -331,6 +341,9 @@ def _linear_assignment(
     cost_matrix: np.ndarray,
     max_cost: float,
 ) -> tuple[list[tuple[int, int]], list[int], list[int]]:
+    native = native_module()
+    if native is not None:
+        return native.linear_assignment(cost_matrix, float(max_cost))
     n_rows, n_cols = cost_matrix.shape
     if n_rows == 0 or n_cols == 0:
         return [], list(range(n_rows)), list(range(n_cols))
@@ -410,6 +423,26 @@ def iou_buffer_for_interval(dt_s: float) -> float:
     return float(min(0.5, max(0.0, 1.5 * (dt_s - 0.1))))
 
 
+class _NativeKfView:
+    __slots__ = ("mean",)
+
+    def __init__(self, mean: list[float]) -> None:
+        self.mean = np.asarray(mean, dtype=np.float64)
+
+
+class _NativeTrackView:
+    __slots__ = ("track_id", "kf", "state", "time_since_update", "class_id")
+
+    def __init__(
+        self, track_id: int, mean: list[float], is_lost: bool, tsu: int, class_id: int
+    ) -> None:
+        self.track_id = track_id
+        self.kf = _NativeKfView(mean)
+        self.state = "lost" if is_lost else "tracked"
+        self.time_since_update = tsu
+        self.class_id = class_id
+
+
 class ByteTracker:
     """ByteTrack multi-object tracker (Zhang et al., ECCV 2022) with diagnostic event reporting.
 
@@ -462,15 +495,43 @@ class ByteTracker:
         self._next_id = 1
         self._next_uid = 1
         self._frame_id = 0
-        self._tracks: list[_TrackState] = []
+        self._py_tracks: list[_TrackState] = []
         self.last_events: list[dict[str, Any]] = []
+        self._native: Any = None
+        if type(self) is ByteTracker:
+            native = native_module()
+            if native is not None:
+                self._native = native.NativeByteBotTracker(
+                    False,
+                    self.track_high_thresh,
+                    self.track_low_thresh,
+                    self.new_track_thresh,
+                    self.match_thresh,
+                    self.second_match_thresh,
+                    self.unconfirmed_match_thresh,
+                    self.track_buffer,
+                    self.spawn_overlap_thresh,
+                    self.duplicate_iou,
+                )
+
+    @property
+    def _tracks(self) -> list[Any]:
+        if self._native is not None:
+            return [_NativeTrackView(*row) for row in self._native.track_means()]
+        return self._py_tracks
+
+    @_tracks.setter
+    def _tracks(self, value: list[_TrackState]) -> None:
+        self._py_tracks = value
 
     def reset(self) -> None:
         self._next_id = 1
         self._next_uid = 1
         self._frame_id = 0
-        self._tracks.clear()
+        self._py_tracks.clear()
         self.last_events = []
+        if self._native is not None:
+            self._native.reset()
 
     def _compute_first_stage_cost(
         self,
@@ -543,6 +604,10 @@ class ByteTracker:
         frame_bgr: np.ndarray | None = None,
     ) -> list[Track]:
         """Advance the tracker by one frame and return the confirmed tracks observed this frame."""
+        if self._native is not None:
+            outputs, events = self._native.update(detections, self.iou_buffer, None)
+            self.last_events = events
+            return outputs
         self._frame_id += 1
         events: list[dict[str, Any]] = []
 
@@ -679,6 +744,8 @@ class ByteTracker:
         Useful for display and anonymization so boxes don't blink when the detector misses a
         frame. These are predictions, not observations; they are never written to exports.
         """
+        if self._native is not None:
+            return self._native.coasting_tracks(max_frames)
         out = [
             t.to_track(coasting=True)
             for t in self._tracks
@@ -893,6 +960,23 @@ class BotSortTracker(ByteTracker):
         self._frame_boxes = np.zeros((0, 4), dtype=np.float64)
         # Appearance is fused into the first association, which only sees high-score detections.
         self.embedding_min_confidence = self.track_high_thresh
+        if type(self) is BotSortTracker:
+            native = native_module()
+            if native is not None:
+                self._native = native.NativeByteBotTracker(
+                    True,
+                    self.track_high_thresh,
+                    self.track_low_thresh,
+                    self.new_track_thresh,
+                    self.match_thresh,
+                    self.second_match_thresh,
+                    self.unconfirmed_match_thresh,
+                    self.track_buffer,
+                    self.spawn_overlap_thresh,
+                    self.duplicate_iou,
+                    self.proximity_thresh,
+                    self.appearance_thresh,
+                )
 
     def reset(self) -> None:
         super().reset()
@@ -905,6 +989,15 @@ class BotSortTracker(ByteTracker):
         detections: list[Detection],
         frame_bgr: np.ndarray | None = None,
     ) -> list[Track]:
+        if self._native is not None:
+            self.last_cmc_warp = None
+            warp: np.ndarray | None = None
+            if self._cmc is not None and frame_bgr is not None:
+                warp = self._cmc.estimate(frame_bgr, _boxes(detections))
+                self.last_cmc_warp = warp
+            outputs, events = self._native.update(detections, self.iou_buffer, warp)
+            self.last_events = events
+            return outputs
         self._frame_boxes = _boxes(detections)
         # ByteTracker zeros mean[7] (vh) for lost tracks; XywhKalmanFilter also tracks width rate
         # in mean[6]. Keep it across brief occlusions, then zero it to prevent long-gap ballooning.
