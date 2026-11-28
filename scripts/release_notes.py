@@ -45,6 +45,8 @@ def package_versions() -> dict[str, str]:
 
 
 def main(argv: list[str]) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     previous = "--previous" in argv
     args = [a for a in argv if a != "--previous"]
     if len(args) != 1 or not args[0].startswith("v"):

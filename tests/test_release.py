@@ -14,7 +14,11 @@ SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "release_notes.py"
 
 def _notes(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, str(SCRIPT), *args], capture_output=True, text=True, check=False
+        [sys.executable, str(SCRIPT), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
     )
 
 
