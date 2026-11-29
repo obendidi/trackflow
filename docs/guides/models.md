@@ -6,14 +6,15 @@ Run `trackflow models` (or `trackflow models --json` for scripts) to inspect eve
 
 ## Built-in object detectors
 
-All built-in detectors output the 80 COCO classes (`person`, `car`, `truck`, `bicycle`, `backpack`, etc.).
+All built-in detectors except `dfine-s-person` output the 80 COCO classes (`person`, `car`, `truck`, `bicycle`, `backpack`, etc.). `dfine-s-person` detects only people.
 
 | Preset | Architecture & input size | Size (FP32) | Backend | License | Notes |
 | :--- | :--- | ---: | :--- | :--- | :--- |
 | `rtdetr-v2-r18` *(default)* | RT-DETRv2 ResNet-18 (640×640) | 81.1 MB | ONNX | Apache-2.0 | Balanced accuracy and speed; 111.7 FPS on T4 TensorRT FP16 |
 | `dfine-n` | D-FINE Nano (640×640) | 15.3 MB | ONNX | Apache-2.0 | Smallest Apache-2.0 ONNX download |
 | `dfine-s` | D-FINE Small (640×640) | 41.5 MB | ONNX | Apache-2.0 | Fast COCO transformer; 121.8 FPS on T4 TensorRT FP16 |
-| `dfine-m` | D-FINE Medium (640×640) | 78.6 MB | ONNX | Apache-2.0 | Highest MOT17 HOTA (`46.5`) among Apache-2.0 ONNX presets |
+| `dfine-m` | D-FINE Medium (640×640) | 78.6 MB | ONNX | Apache-2.0 | `46.5` MOT17 HOTA with ByteTrack |
+| `dfine-s-person` | D-FINE Small, person only (640×960) | 43.2 MB | ONNX | Apache-2.0 | Crowds and occlusion; `48.3` MOT17 and `35.7` MOT20 HOTA with ByteTrack. Trained on Open Images and COCO only (no CrowdHuman) |
 | `rfdetr-nano` | RF-DETR Nano (384×384) | 108.1 MB | ONNX | Apache-2.0 | Fast on Apple Silicon and WebGPU; stays FP32 on TensorRT |
 | `rfdetr-small` | RF-DETR Small (512×512) | 114.7 MB | ONNX | Apache-2.0 | Stays FP32 on TensorRT |
 | `rfdetr-base` | RF-DETR Base (560×560) | 107.8 MB | ONNX | Apache-2.0 | Uses CoreML `NeuralNetwork` format on macOS; stays FP32 on TensorRT |

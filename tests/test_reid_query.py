@@ -293,7 +293,7 @@ def test_export_search_prompts_writes_sam3_compatible_manifest(tmp_path: Path) -
 def test_new_apache2_presets_are_pinned_and_rfdetr_normalizes() -> None:
     from trackflow.models import MODEL_REGISTRY, VLM_REGISTRY
 
-    for name in ("dfine-s", "dfine-m"):
+    for name in ("dfine-s", "dfine-m", "dfine-s-person"):
         spec = MODEL_REGISTRY[name]
         assert spec.license == "Apache-2.0"
         assert spec.revision and len(spec.revision) == 40

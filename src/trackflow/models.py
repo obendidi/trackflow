@@ -115,6 +115,16 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         description="79 MB COCO-only D-FINE detector; higher MOT recall than rtdetr-v2-r18.",
         revision="489756db2825cb068a588fe930af239a656d1fe1",
     ),
+    "dfine-s-person": ModelSpec(
+        name="dfine-s-person",
+        repo_id="obendidi/dfine-s-person-ONNX",
+        architecture="D-FINE Small, person only",
+        license="Apache-2.0",
+        approx_size_mb=43.2,
+        default_input_size=(640, 960),
+        description="Person-only D-FINE-S for crowds, trained on Open Images and COCO (no CrowdHuman).",
+        revision="38fcc5826b3dc72e713dc8b0c1645b18589989ee",
+    ),
     "rtdetr-v2-r18": ModelSpec(
         name="rtdetr-v2-r18",
         repo_id="onnx-community/rtdetr_v2_r18vd-ONNX",

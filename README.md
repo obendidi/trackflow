@@ -254,7 +254,8 @@ Weights download automatically from Hugging Face on first use. `trackflow models
 | `rfdetr-large` | RF-DETR Large (704×704) | ~136 MB | Apache-2.0 | Most accurate preset; needs the `transformers` extra |
 | `dfine-n` | D-FINE Nano (640×640) | ~15 MB | Apache-2.0 | Small download |
 | `dfine-s` | D-FINE Small (640×640) | ~42 MB | Apache-2.0 | Compact COCO-only ONNX |
-| `dfine-m` | D-FINE Medium (640×640) | ~79 MB | Apache-2.0 | Highest Apache-2.0 ONNX MOT17 HOTA |
+| `dfine-m` | D-FINE Medium (640×640) | ~79 MB | Apache-2.0 | |
+| `dfine-s-person` | D-FINE Small, person only (640×960) | ~43 MB | Apache-2.0 | Crowds and occlusion; detects only people |
 | `yolo26n` … `yolo26x` | YOLO26 Nano to XLarge (640×640) | 10–223 MB | **AGPL-3.0** | Commercial use needs an Ultralytics license |
 | `deimv2-atto` | DEIMv2 Atto (320×320) | ~2 MB | **Non-commercial** | Tiny edge model, FP32 only |
 | `deimv2-s` | DEIMv2 Small, DINOv3 backbone (640×640) | ~41 MB | **Non-commercial** + DINOv3 | FP32 only |
@@ -263,6 +264,7 @@ Most presets also have `--precision fp16` and `int8` variants. Trackflow itself 
 
 | Preset | HOTA | IDF1 | MOTA |
 | :--- | ---: | ---: | ---: |
+| `dfine-s-person` | 48.3 | 57.2 | 41.8 |
 | `dfine-m` | 46.5 | 55.1 | 39.2 |
 | `rtdetr-v2-r18` *(default)* | 45.1 | 53.9 | 39.8 |
 | `rfdetr-large` | 44.3 | 51.1 | 35.9 |
@@ -270,7 +272,7 @@ Most presets also have `--precision fp16` and `int8` variants. Trackflow itself 
 | `yolo26n` | 37.4 | 41.4 | 27.9 |
 | `rfdetr-nano` | 36.5 | 40.5 | 28.2 |
 
-`dfine-m` scores highest here (`46.5` HOTA with ByteTrack, `46.9` with BoT-SORT) while `rtdetr-v2-r18` remains the faster default (`10.0` vs `7.3` FPS on M4 Pro CoreML). Test on footage like yours before switching.
+`dfine-s-person` scores highest here and runs at `41.4` FPS on M4 Pro CoreML with ByteTrack (vs `10.0` for `rtdetr-v2-r18`). It detects only people and was fine-tuned for crowds on commercially usable data (Open Images and COCO, no CrowdHuman), so the gap is largest on dense scenes: `35.7` vs `23.5` HOTA on MOT20 with ByteTrack. On sports footage it also detects spectators, which hurts SportsMOT scores (`35.4` vs `42.0` HOTA). Test on footage like yours before switching.
 
 You aren't limited to presets. `-m` also takes any compatible ONNX repo on Hugging Face (`owner/repo`), a local `.onnx` file, or, with the extra installed, any Transformers object-detection checkpoint as `hf:owner/repo`:
 
