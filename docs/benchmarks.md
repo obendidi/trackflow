@@ -6,31 +6,58 @@ All measurements below are reproducible from scripts in the repository. Numbers 
 
 ![Trackflow vs. Roboflow trackers speed and quality Pareto frontier and per-benchmark academic SOTA context](benchmarks-trackers.png)
 
-Evaluated across **81 videos (~59,800 frames)** using identical detections from Trackflow's default Apache-2.0 detector (`rtdetr-v2-r18`, `--threshold 0.45`, Apple M4 Pro) so every row isolates the tracking algorithm alone:
+Evaluated across **81 videos (~59,800 frames)** using identical detections from Trackflow's default Apache-2.0 detector (`rtdetr-v2-r18`, `--threshold 0.45`, Trackflow v0.7.0 on an Apple M4 Pro) so every row isolates the tracking algorithm alone:
 
 | Tracker | DanceTrack (25) | SportsMOT (45) | MOT17 (7) | MOT20 (4) | Mean HOTA | Total ID switches | Tracker FPS | End-to-End FPS |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`nltrack --reid osnet`** | **47.1** | **50.2** | **48.1** | 26.1 | **42.9** | **5,193** | 133 | 5.4 |
-| **`nltrack`** *(no Re-ID)* | 39.0 | 45.6 | 47.3 | **26.3** | **39.6** | 6,209 | 143 | 9.0 |
-| **`botsort --reid osnet`** | 39.0 | 45.0 | 46.9 | 24.4 | **38.8** | 6,435 | 205 | 5.5 |
-| **`ocsort`** *(no Re-ID)* | 37.9 | 46.0 | 46.3 | 23.3 | **38.4** | 5,501 | 203 | 9.2 |
-| **`boosttrack`** *(no Re-ID)* | 37.5 | 44.4 | 46.9 | 24.0 | **38.2** | 5,549 | 201 | 9.2 |
-| **`botsort`** *(no Re-ID)* | 36.7 | 44.3 | 46.5 | 24.3 | **37.9** | 6,475 | 221 | 9.3 |
-| `bytetrack` *(also in browser)* | 33.1 | 39.8 | 45.1 | 23.5 | 35.4 | 7,038 | **2,900** | **9.7** |
-| *Roboflow `cbiou` (`0.45/0.50`)* | 36.0 | 43.4 | 46.4 | 24.2 | 37.5 | 7,533 | 2,072 | 9.6 |
-| *Roboflow `botsort` (`0.45/0.50`)* | 35.9 | 43.6 | 46.3 | 24.0 | 37.4 | 6,922 | 194 | 9.2 |
-| *Roboflow `ocsort+cmc` (`0.45`)* | 33.4 | 43.8 | 44.2 | 15.9 | 34.3 | 8,057 | 196 | 9.2 |
-| *Roboflow `botsort` (defaults `0.60/0.70`)* | 39.6 | 50.0 | 42.6 | 13.6 | 36.4 | 4,349 | 207 | 9.2 |
+| **`nltrack --reid osnet --postprocess`** *(offline)* | **47.5** | **52.5** | **50.8** | **27.9** | **44.7** | **4,293** | 229 | 8.1\* |
+| **`nltrack --reid osnet`** | 47.1 | 50.2 | 48.1 | 26.1 | 42.9 | 5,193 | 228 | 8.1 |
+| **`botsort --reid osnet --postprocess`** *(offline)* | 42.3 | 50.2 | 49.7 | 25.7 | 42.0 | 4,760 | 247 | 8.2\* |
+| **`nltrack`** *(no Re-ID)* | 39.0 | 45.6 | 47.3 | 26.3 | 39.6 | 6,209 | 246 | 9.7 |
+| **`botsort --reid osnet`** | 39.0 | 45.0 | 46.9 | 24.4 | 38.8 | 6,437 | 252 | 8.2 |
+| **`ocsort`** *(no Re-ID)* | 37.9 | 46.0 | 46.3 | 23.3 | 38.4 | 5,501 | 253 | 9.7 |
+| **`boosttrack`** *(no Re-ID)* | 37.5 | 44.4 | 46.9 | 24.0 | 38.2 | 5,549 | 251 | 9.7 |
+| **`botsort`** *(no Re-ID)* | 36.7 | 44.3 | 46.5 | 24.3 | 37.9 | 6,475 | 256 | 9.7 |
+| `bytetrack` *(also in browser)* | 33.1 | 39.8 | 45.1 | 23.5 | 35.4 | 7,038 | **73,769** | **10.1** |
+| *Roboflow `cbiou` (`0.45/0.50`)* | 36.0 | 43.4 | 46.4 | 24.2 | 37.5 | 7,533 | 2,050 | 10.1 |
+| *Roboflow `botsort` (`0.45/0.50`)* | 35.9 | 43.6 | 46.2 | 24.0 | 37.4 | 6,922 | 204 | 9.7 |
+| *Roboflow `ocsort+cmc` (`0.45`)* | 33.4 | 43.7 | 44.2 | 15.9 | 34.3 | 8,057 | 206 | 9.7 |
+| *Roboflow `botsort` (defaults `0.60/0.70`)* | 39.6 | 50.0 | 42.6 | 13.6 | 36.4 | 4,349 | 218 | 9.7 |
 
 ### How to read these numbers
 
 - **HOTA (0–100, higher is better)**: Balances detection accuracy and association accuracy equally.
 - **ID switches (lower is better)**: Count of mid-video ID swaps or resets.
-- **Tracker FPS vs End-to-End FPS**: Tracker FPS measures association alone; End-to-End FPS includes per-frame detection (and `osnet` Re-ID crops when enabled) on a laptop.
+- **Tracker FPS vs End-to-End FPS**: Tracker FPS measures association alone (including camera-motion compensation); End-to-End FPS adds per-frame detection and `osnet` Re-ID crops when enabled, both timed on CoreML. For every tracker except ByteTrack, OpenCV camera-motion compensation is most of the `~4–5 ms/frame` tracker time; matching itself takes `0.06–1 ms/frame` on the Rust core.
+- **`--postprocess` rows (\*)**: offline, for recorded videos only; their Tracker and End-to-End FPS include the post-processing pass (`~60–430 ms` per video on average).
 - **Datasets**: **DanceTrack** (25 clips of dancers in identical outfits), **SportsMOT** (45 fast-panning sports clips), **MOT17** (7 busy street scenes), **MOT20** (4 dense pedestrian crowds, second halves).
 - **Why academic SOTA is higher (~66–77 HOTA)**: Leaderboard papers train a specialist detector (usually YOLOX-X) directly on each dataset — learning, for instance, to ignore crowd spectators in SportsMOT — and often interpolate tracks offline after the video ends. Trackflow runs one off-the-shelf, general-purpose Apache-2.0 COCO detector live, frame by frame. Pass `--threshold 0.6` on sports broadcasts for spectator filtering comparable to Roboflow's `0.60/0.70` default.
 
 Reproduce with [`scripts/eval_benchmarks.py`](https://github.com/obendidi/trackflow/blob/main/scripts/eval_benchmarks.py) (controls run `trackers==2.7.0`, scored via `trackers eval`, matching TrackEval).
+
+## Native Rust core vs. pure Python (v0.7.0)
+
+Every wheel bundles the compiled `trackflow._native` Rust extension (`abi3-py310`) and uses it by default. Set `TRACKFLOW_BACKEND=python` to force the pure-Python reference path, or check the active backend with `trackflow info`.
+
+Measured interleaved on Apple M4 Pro (`OMP_NUM_THREADS=4`, 1080p inputs and 1,203 crowded `MOT20-03` frames, tracker times without camera-motion compensation, `0` ID diffs across all trackers):
+
+| Component / Tracker | `v0.6.1` *(NumPy/SciPy)* | Pure-Python + OpenCV (`#148`) | **Rust default (`_native`)** | Speedup vs `v0.6.1` | Parity |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| `detector.preprocess` (`norm=False`, 1080p) | `0.888 ms/f` | `0.414 ms/f` | **`0.308 ms/f`** | **2.9x** | `0.0` diff |
+| `detector.preprocess` (`norm=True`, 1080p) | `3.425 ms/f` | `0.479 ms/f` | **`0.304 ms/f`** | **11.3x** | `4.77e-7` |
+| `ReidEmbedder` crop prep *(16 crops)* | `4.183 ms/f` | `0.960 ms/f` | **`0.587 ms/f`** | **7.1x** | `0.0` diff |
+| `postprocess_detr_outputs` *(300×80)* | `0.197 ms/f` | `0.167 ms/f` | **`0.040 ms/f`** | **4.9x** | `0.0` box diff |
+| `bytetrack` *(MOT20-03)* | `0.911 ms/f` | `0.878 ms/f` | **`0.079 ms/f`** | **11.5x** | `0` ID diffs |
+| `botsort` *(MOT20-03)* | `0.872 ms/f` | `0.841 ms/f` | **`0.092 ms/f`** | **9.5x** | `0` ID diffs |
+| `botsort + osnet` *(MOT20-03)* | `1.204 ms/f` | `1.201 ms/f` | **`0.151 ms/f`** | **8.0x** | `0` ID diffs |
+| `ocsort` *(MOT20-03)* | `0.949 ms/f` | `0.916 ms/f` | **`0.058 ms/f`** | **16.3x** | `0` ID diffs |
+| `boosttrack` *(MOT20-03)* | `1.280 ms/f` | `1.218 ms/f` | **`0.093 ms/f`** | **13.8x** | `0` ID diffs |
+| `boosttrack + osnet` *(MOT20-03)* | `1.608 ms/f` | `1.466 ms/f` | **`0.181 ms/f`** | **8.9x** | `0` ID diffs |
+| `nltrack` *(MOT20-03)* | — | `1.579 ms/f` | **`0.137 ms/f`** | **11.5x** *(vs `#148`)* | `0` ID diffs |
+| `nltrack + osnet` *(MOT20-03)* | — | `2.277 ms/f` | **`0.962 ms/f`** | **2.4x** *(vs `#148`)* | `0` ID diffs |
+| `postprocess_records` *(68.9k rows)* | — | `982.3 ms` | **`885.8 ms`** | **1.11x** *(vs `#148`)* | bit-exact |
+
+These are matching-only times. With camera-motion compensation on (the default for `botsort`, `ocsort`, `boosttrack` and `nltrack`), the OpenCV optical-flow step takes most of the `~4–5 ms/frame`, which is why those trackers show `~230–260` FPS in the 81-video table above while ByteTrack shows `~74,000`. Reproduce on your own CPU/CUDA/TensorRT machine with `uv run python scripts/bench_rust_vs_python.py`.
 
 ## Detector accuracy on MOT17 (with ByteTrack)
 
