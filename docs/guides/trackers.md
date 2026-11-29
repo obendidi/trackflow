@@ -6,7 +6,7 @@ Trackflow separates detection from association so you can swap trackers with `--
 
 | `--tracker` | Algorithm | Best for | Speed / accuracy tradeoff |
 | :--- | :--- | :--- | :--- |
-| `bytetrack` *(default)* | [ByteTrack](https://arxiv.org/abs/2110.06864) (ECCV 2022) | Fixed cameras, low-CPU devices, browser WebGPU | Fastest matching (~2,900 tracker FPS); no camera compensation or Re-ID |
+| `bytetrack` *(default)* | [ByteTrack](https://arxiv.org/abs/2110.06864) (ECCV 2022) | Fixed cameras, low-CPU devices, browser WebGPU | Fastest matching (~74,000 tracker FPS); no camera compensation or Re-ID |
 | `ocsort` | [OC-SORT](https://arxiv.org/abs/2203.14360) (CVPR 2023) | Fast motion, sports, nonlinear paths without Re-ID overhead | Strong no-Re-ID baseline (`38.4` mean HOTA, `5,501` ID switches across 4 datasets) |
 | `botsort` | [BoT-SORT](https://arxiv.org/abs/2206.14651) (2022) | Moving/panning cameras and crowded scenes; pairs with `--reid osnet` | `38.8` mean HOTA when paired with `--reid osnet` |
 | `boosttrack` | [BoostTrack++](https://arxiv.org/abs/2408.13003) (2024) | Crowded occlusions where boxes dip below threshold briefly | Strong MOT17 (`46.9`) and MOT20 (`24.0`) HOTA with camera compensation and optional `--reid osnet` |
