@@ -125,6 +125,16 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         description="Person-only D-FINE-S for crowds, trained on Open Images and COCO (no CrowdHuman).",
         revision="38fcc5826b3dc72e713dc8b0c1645b18589989ee",
     ),
+    "dfine-s-crowd": ModelSpec(
+        name="dfine-s-crowd",
+        repo_id="obendidi/dfine-s-crowd-ONNX",
+        architecture="D-FINE Small, person only",
+        license="Apache-2.0",
+        approx_size_mb=43.2,
+        default_input_size=(640, 960),
+        description="Person-only D-FINE-S for dense crowds; also detects sports spectators (no CrowdHuman).",
+        revision="985ea6c2c3aa403232e847c949d2e9992b6ee6ba",
+    ),
     "rtdetr-v2-r18": ModelSpec(
         name="rtdetr-v2-r18",
         repo_id="onnx-community/rtdetr_v2_r18vd-ONNX",
