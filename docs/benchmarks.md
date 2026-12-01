@@ -63,7 +63,8 @@ These are matching-only times. With camera-motion compensation on (the default f
 
 | Preset | HOTA | IDF1 | MOTA | License |
 | :--- | ---: | ---: | ---: | :--- |
-| `dfine-s-person` | **48.3** | **57.2** | **41.8** | Apache-2.0 |
+| `dfine-s-crowd` | **48.7** | **57.6** | 40.1 | Apache-2.0 |
+| `dfine-s-person` | 48.3 | 57.2 | **41.8** | Apache-2.0 |
 | `dfine-m` | 46.5 | 55.1 | 39.2 | Apache-2.0 |
 | `rtdetr-v2-r18` *(default)* | 45.1 | 53.9 | 39.8 | Apache-2.0 |
 | `rfdetr-large` | 44.3 | 51.1 | 35.9 | Apache-2.0 (`[transformers]`) |
@@ -71,7 +72,7 @@ These are matching-only times. With camera-motion compensation on (the default f
 | `yolo26n` | 37.4 | 41.4 | 27.9 | AGPL-3.0 |
 | `rfdetr-nano` | 36.5 | 40.5 | 28.2 | Apache-2.0 |
 
-`dfine-s-person` scores highest and runs at `41.4` FPS on M4 Pro CoreML with ByteTrack (vs `10.0` for `rtdetr-v2-r18` and `7.3` for `dfine-m`). It detects only people. Its largest gain is on dense crowds (`35.7` vs `23.5` HOTA on MOT20 with ByteTrack); on SportsMOT it also detects spectators and scores lower (`35.4` vs `42.0`).
+`dfine-s-person` runs at `41.4` FPS on M4 Pro CoreML with ByteTrack (vs `10.0` for `rtdetr-v2-r18` and `7.3` for `dfine-m`). It detects only people. Its largest gain is on dense crowds (`35.7` vs `23.5` HOTA on MOT20 with ByteTrack); on SportsMOT it also detects spectators and scores lower (`35.4` vs `42.0`). `dfine-s-crowd` pushes that trade further: `42.2` HOTA on MOT20 and `27.0` on SportsMOT.
 
 ## Natural-language track search (PA-100K & UPAR)
 

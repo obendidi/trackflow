@@ -7,6 +7,7 @@ Notable changes in each release. The format follows [Keep a Changelog](https://k
 ### Added
 
 - `dfine-s-person` detector preset (`obendidi/dfine-s-person-ONNX`, Apache-2.0): a person-only D-FINE-S at 640×960 fine-tuned for crowds on Open Images and COCO, with no CrowdHuman or benchmark data. With ByteTrack it reaches `48.3` HOTA on MOT17 (vs `45.1` for `rtdetr-v2-r18`) and `35.7` on MOT20 (vs `23.5`), and runs at `41.4` FPS on M4 Pro CoreML (vs `10.0`). It scores lower on SportsMOT (`35.4` vs `42.0`) because it also detects spectators.
+- `dfine-s-crowd` detector preset (`obendidi/dfine-s-crowd-ONNX`, Apache-2.0): a person-only D-FINE-S at 640×960 for dense crowds, additionally trained on 27,817 Open Images crowd photos labelled by `dfine-s-person`. With ByteTrack it reaches `42.2` HOTA on MOT20 (vs `35.7` for `dfine-s-person` and `23.5` for `rtdetr-v2-r18`) and `48.7` on MOT17, but `27.0` on SportsMOT (vs `35.4`) because it detects spectators.
 
 ## [0.7.0] - 2026-11-28
 
