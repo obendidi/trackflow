@@ -1,12 +1,11 @@
-//! Native Rust acceleration kernels for offline track post-processing.
-
-use std::collections::HashMap;
+//! PyO3 bindings for offline track post-processing kernels (delegates to `postproc_core`).
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 
 use crate::interop::{borrow_boxes_f64, get_cache};
+use crate::postproc_core::compute_frame_overlaps_core;
 
 fn borrow_1d_i64<'py>(
     py: Python<'py>,
@@ -70,21 +69,8 @@ pub fn compute_frame_overlaps<'py>(
         .get_item("data")?
         .extract()?;
 
-    let max_ioa = if n == 0 {
-        &mut []
-    } else {
-        unsafe { std::slice::from_raw_parts_mut(ioa_ptr as *mut f64, n) }
-    };
-    let max_iou = if n == 0 {
-        &mut []
-    } else {
-        unsafe { std::slice::from_raw_parts_mut(iou_ptr as *mut f64, n) }
-    };
-    max_ioa.fill(0.0);
-    max_iou.fill(0.0);
-
     let pair_dict = PyDict::new(py);
-    if n < 2 {
+    if n == 0 {
         return Ok((out_ioa.unbind(), out_iou.unbind(), pair_dict));
     }
 
@@ -92,75 +78,12 @@ pub fn compute_frame_overlaps<'py>(
     let tids = unsafe { std::slice::from_raw_parts(t_ptr as *const i64, n) };
     let boxes = unsafe { std::slice::from_raw_parts(b_ptr as *const f64, n * 4) };
 
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by_key(|&i| frames[i]);
+    let (ioa_vec, iou_vec, pair_map) = compute_frame_overlaps_core(frames, tids, boxes);
 
-    let mut pair_map: HashMap<(i64, i64), Vec<(i64, f64)>> = HashMap::new();
-    let mut areas: Vec<f64> = Vec::new();
-    let mut start = 0usize;
-    while start < n {
-        let fr = frames[order[start]];
-        let mut end = start + 1;
-        while end < n && frames[order[end]] == fr {
-            end += 1;
-        }
-        let c = end - start;
-        if c >= 2 {
-            let group = &order[start..end];
-            areas.clear();
-            areas.reserve(c);
-            for &idx in group {
-                let base = idx * 4;
-                let a = ((boxes[base + 2] - boxes[base]) * (boxes[base + 3] - boxes[base + 1]))
-                    .max(1e-9);
-                areas.push(a);
-            }
-            for a in 0..c {
-                let idx_a = group[a];
-                let ba = idx_a * 4;
-                let (ax1, ay1, ax2, ay2) = (boxes[ba], boxes[ba + 1], boxes[ba + 2], boxes[ba + 3]);
-                let area_a = areas[a];
-                let ta = tids[idx_a];
-                for b in (a + 1)..c {
-                    let idx_b = group[b];
-                    let bb = idx_b * 4;
-                    let iw = (ax2.min(boxes[bb + 2]) - ax1.max(boxes[bb])).max(0.0);
-                    if iw <= 0.0 {
-                        continue;
-                    }
-                    let ih = (ay2.min(boxes[bb + 3]) - ay1.max(boxes[bb + 1])).max(0.0);
-                    if ih <= 0.0 {
-                        continue;
-                    }
-                    let inter = iw * ih;
-                    let area_b = areas[b];
-                    let ioa_ab = inter / area_a;
-                    let ioa_ba = inter / area_b;
-                    let iou = inter / (area_a + area_b - inter).max(1e-9);
-                    if ioa_ab > max_ioa[idx_a] {
-                        max_ioa[idx_a] = ioa_ab;
-                    }
-                    if ioa_ba > max_ioa[idx_b] {
-                        max_ioa[idx_b] = ioa_ba;
-                    }
-                    if iou > max_iou[idx_a] {
-                        max_iou[idx_a] = iou;
-                    }
-                    if iou > max_iou[idx_b] {
-                        max_iou[idx_b] = iou;
-                    }
-                    if iou >= 0.20 {
-                        let tb = tids[idx_b];
-                        if ta != tb {
-                            let key = if ta < tb { (ta, tb) } else { (tb, ta) };
-                            pair_map.entry(key).or_default().push((fr, iou));
-                        }
-                    }
-                }
-            }
-        }
-        start = end;
-    }
+    let max_ioa = unsafe { std::slice::from_raw_parts_mut(ioa_ptr as *mut f64, n) };
+    let max_iou = unsafe { std::slice::from_raw_parts_mut(iou_ptr as *mut f64, n) };
+    max_ioa.copy_from_slice(&ioa_vec);
+    max_iou.copy_from_slice(&iou_vec);
 
     for (key, vals) in pair_map {
         let py_key = PyTuple::new(py, [key.0, key.1])?;
