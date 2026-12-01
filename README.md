@@ -247,11 +247,11 @@ Weights download automatically from Hugging Face on first use. `trackflow models
 | Preset | Model | Size (FP32) | License | Notes |
 | :--- | :--- | ---: | :--- | :--- |
 | `rtdetr-v2-r18` *(default)* | RT-DETRv2 ResNet-18 (640×640) | ~81 MB | Apache-2.0 | Balanced default for crowded scenes |
-| `rfdetr-nano` | RF-DETR Nano (384×384) | ~108 MB | Apache-2.0 | Fast on Apple Silicon and WebGPU |
-| `rfdetr-small` | RF-DETR Small (512×512) | ~115 MB | Apache-2.0 | |
-| `rfdetr-medium` | RF-DETR Medium (576×576) | ~121 MB | Apache-2.0 | |
-| `rfdetr-base` | RF-DETR Base (560×560) | ~108 MB | Apache-2.0 | |
-| `rfdetr-large` | RF-DETR Large (704×704) | ~136 MB | Apache-2.0 | Most accurate preset; needs the `transformers` extra |
+| `rfdetr-nano` | RF-DETR Nano (384×384) | ~108 MB | Apache-2.0 + Objects365 pretraining | Fast on Apple Silicon and WebGPU |
+| `rfdetr-small` | RF-DETR Small (512×512) | ~115 MB | Apache-2.0 + Objects365 pretraining | |
+| `rfdetr-medium` | RF-DETR Medium (576×576) | ~121 MB | Apache-2.0 + Objects365 pretraining | |
+| `rfdetr-base` | RF-DETR Base (560×560) | ~108 MB | Apache-2.0 + Objects365 pretraining | |
+| `rfdetr-large` | RF-DETR Large (704×704) | ~136 MB | Apache-2.0 + Objects365 pretraining | Most accurate preset; needs the `transformers` extra |
 | `dfine-n` | D-FINE Nano (640×640) | ~15 MB | Apache-2.0 | Small download |
 | `dfine-s` | D-FINE Small (640×640) | ~42 MB | Apache-2.0 | Compact COCO-only ONNX |
 | `dfine-m` | D-FINE Medium (640×640) | ~79 MB | Apache-2.0 | |
@@ -261,7 +261,7 @@ Weights download automatically from Hugging Face on first use. `trackflow models
 | `deimv2-atto` | DEIMv2 Atto (320×320) | ~2 MB | **Non-commercial** | Tiny edge model, FP32 only |
 | `deimv2-s` | DEIMv2 Small, DINOv3 backbone (640×640) | ~41 MB | **Non-commercial** + DINOv3 | FP32 only |
 
-Most presets also have `--precision fp16` and `int8` variants. Trackflow itself is Apache-2.0, but each model's weights carry their own license, so check the table before shipping a product. With ByteTrack on the MOT17 split used for the [tracker scores](#trackers):
+Most presets also have `--precision fp16` and `int8` variants. Trackflow itself is Apache-2.0, but each model's weights carry their own license, so check the table before shipping a product. The `rfdetr-*` weights are Apache-2.0, but Roboflow pretrained them on Objects365, whose terms limit the dataset to academic use, so check those terms for commercial use. `rtdetr-v2-r18` and the `dfine-*` presets were trained without Objects365. With ByteTrack on the MOT17 split used for the [tracker scores](#trackers):
 
 | Preset | HOTA | IDF1 | MOTA |
 | :--- | ---: | ---: | ---: |
