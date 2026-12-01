@@ -61,6 +61,7 @@ class CountingLine:
 class _TrackSide:
     side: float  # side the track was last confirmed on
     point: Point  # its latest foot point on that side
+    last_seen_s: float = 0.0  # latest timestamp this track was observed
     pending_since_s: float | None = None  # when it was first seen on the other side
     pending_spans: bool = False  # whether that move went through the segment
 
@@ -87,6 +88,22 @@ class LineCounter:
         for line in self.lines:
             self._sides.pop((line.name, track_id), None)
 
+    def reset_state(self) -> None:
+        """Clear active per-track side state while preserving cumulative crossing counts.
+
+        Call after a stream reconnect or tracker epoch reset so tracks emerging in the new
+        epoch cannot trigger phantom crossings against stale pre-gap positions.
+        """
+        self._sides.clear()
+
+    def prune_inactive(self, current_timestamp_s: float, max_idle_s: float) -> int:
+        """Drop saved side state for tracks not seen within ``max_idle_s`` seconds."""
+        cutoff = float(current_timestamp_s) - max(0.0, float(max_idle_s))
+        stale = [key for key, st in self._sides.items() if st.last_seen_s < cutoff]
+        for key in stale:
+            del self._sides[key]
+        return len(stale)
+
     def update(self, tracks: Sequence[Track], timestamp_s: float) -> list[dict[str, Any]]:
         """Record this frame's tracks and return a ``line_crossed`` event per new crossing."""
         events: list[dict[str, Any]] = []
@@ -99,8 +116,9 @@ class LineCounter:
                 key = (line.name, tr.track_id)
                 state = self._sides.get(key)
                 if state is None:
-                    self._sides[key] = _TrackSide(side, point)
+                    self._sides[key] = _TrackSide(side, point, last_seen_s=timestamp_s)
                     continue
+                state.last_seen_s = timestamp_s
                 if (state.side > 0) == (side > 0):
                     state.point, state.pending_since_s = point, None
                     continue

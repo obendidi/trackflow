@@ -710,6 +710,64 @@ class TrackCardIndex:
     def sorted_cards(self) -> list[TrackCard]:
         return sorted(self.cards.values(), key=lambda c: c.track_id)
 
+    def prune_inactive(
+        self,
+        current_frame: int,
+        max_idle_frames: int,
+        *,
+        max_cards: int | None = None,
+    ) -> list[TrackCard]:
+        """Evict retired track cards and auxiliary dicts to bound 24/7 RAM and merge CPU.
+
+        Returns the evicted :class:`TrackCard` objects (sorted by ``track_id``) so callers can
+        flush them to rolling storage before dropping in-memory state.
+        """
+        cutoff = int(current_frame) - max(1, int(max_idle_frames))
+        evict_ids: set[int] = {
+            cid for cid, card in self.cards.items() if card.last_frame < cutoff
+        }
+        if max_cards is not None and max_cards >= 0:
+            remaining = len(self.cards) - len(evict_ids)
+            if remaining > max_cards:
+                overflow = remaining - max_cards
+                oldest = sorted(
+                    (
+                        (card.last_frame, cid)
+                        for cid, card in self.cards.items()
+                        if cid not in evict_ids
+                    ),
+                    key=lambda pair: (pair[0], pair[1]),
+                )
+                for _, cid in oldest[:overflow]:
+                    evict_ids.add(cid)
+
+        evicted: list[TrackCard] = []
+        for cid in sorted(evict_ids):
+            card = self.cards.pop(cid, None)
+            if card is not None:
+                evicted.append(card)
+            self._vlm_sum.pop(cid, None)
+            self._vlm_emb.pop(cid, None)
+            self._next_embed_s.pop(cid, None)
+            self._reid_sum.pop(cid, None)
+
+        # Clean auxiliary raw-track maps for stale or evicted IDs so nothing grows unboundedly.
+        stale_raw = {
+            raw
+            for raw, first_f in self._raw_first_frame.items()
+            if first_f < cutoff
+            and (self.canonical_id(raw) not in self.cards or raw in self._decided)
+        }
+        for raw, dst in list(self._alias.items()):
+            if dst in evict_ids or self.canonical_id(dst) not in self.cards:
+                stale_raw.add(raw)
+        for raw in stale_raw:
+            self._raw_first_frame.pop(raw, None)
+            self._pending.pop(raw, None)
+            self._decided.discard(raw)
+            self._alias.pop(raw, None)
+        return evicted
+
     def rebuild_from_postprocess(
         self,
         records: list[dict[str, Any]],

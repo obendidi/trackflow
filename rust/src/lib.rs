@@ -6,6 +6,7 @@ mod interop;
 mod iou;
 mod kalman;
 mod lap;
+mod multicam;
 mod nltrack;
 mod postproc;
 mod trackers;
@@ -27,5 +28,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<trackers::NativeOcSortTracker>()?;
     m.add_class::<trackers::NativeBoostTracker>()?;
     m.add_class::<nltrack::NativeNonLinearTracker>()?;
+    m.add_class::<multicam::NativeWorldFusion>()?;
     Ok(())
 }

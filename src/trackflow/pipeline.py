@@ -11,12 +11,11 @@ import tempfile
 import threading
 import time
 import warnings
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from itertools import count
 from pathlib import Path
-from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from typing import Any, Literal
 
 import cv2
 import numpy as np
@@ -30,7 +29,7 @@ from trackflow.mask_fallback import (
     MaskPropagator,
 )
 from trackflow.models import Precision
-from trackflow.postprocess import postprocess_records
+from trackflow.postprocess import StreamingPostprocessor, postprocess_records
 from trackflow.privacy import AnonymizeMode, PrivacyAnonymizer
 from trackflow.reid import (
     QUERY_THRESHOLDS,
@@ -42,6 +41,15 @@ from trackflow.reid import (
     create_vlm_embedder,
 )
 from trackflow.sinks import ObservationWriter, draw_tracks, write_run_report
+from trackflow.streaming import (
+    STREAM_PARQUET_SCHEMA,
+    CaptureFactory,
+    OpenCvCaptureHandle,
+    RollingObservationWriter,
+    StreamSupervisor,
+    _utc_iso,
+    redact_source,
+)
 from trackflow.tracker import Tracker, compute_iou_matrix, create_tracker, iou_buffer_for_interval
 from trackflow.types import Detection, FrameResult, RunSummary, Track
 
@@ -260,10 +268,7 @@ class _AsyncVideoWriter:
 
 
 def _source_label(source: str | Path | int) -> str:
-    if not _is_stream_url(source):
-        return str(source)
-    url = urlsplit(str(source))
-    return urlunsplit((url.scheme, url.netloc.rsplit("@", 1)[-1], url.path, "", ""))
+    return redact_source(source)
 
 
 def _iter_frames(
@@ -315,7 +320,11 @@ def _iter_frames(
             raise FileNotFoundError(f"Video source not found: {path}")
         capture_source = str(path)
 
-    cap = cv2.VideoCapture(capture_source)
+    cap = (
+        OpenCvCaptureHandle._open_capture(capture_source, 5000, 5000)
+        if _is_stream_url(source)
+        else cv2.VideoCapture(capture_source)
+    )
     ok, first = cap.read()
     if not ok or first is None:
         cap.release()
@@ -491,6 +500,7 @@ class TrackflowPipeline:
         vlm: VlmBackend | None = None,
         reid_merge: bool = False,
         postprocess: bool = False,
+        postprocess_mode: Literal["off", "offline", "stream"] | None = None,
         query: str | None = None,
         query_threshold: float | None = None,
         anonymize: AnonymizeMode = "none",
@@ -583,10 +593,28 @@ class TrackflowPipeline:
             else query_threshold
         )
         self.reid_merge = bool(reid_merge)
-        self.postprocess = bool(postprocess)
+        if postprocess_mode is None:
+            self.postprocess_mode: Literal["off", "offline", "stream"] = (
+                "offline" if postprocess else "off"
+            )
+        else:
+            pm = str(postprocess_mode).strip().lower()
+            if pm not in ("off", "offline", "stream"):
+                raise ValueError(
+                    f"Unknown postprocess_mode {postprocess_mode!r}. Choose 'off', 'offline', or 'stream'."
+                )
+            if postprocess and pm == "off":
+                raise ValueError("Cannot pass postprocess=True with postprocess_mode='off'.")
+            self.postprocess_mode = pm  # type: ignore[assignment]
+        self.postprocess = self.postprocess_mode == "offline"
         if self.query and self.vlm_backend == "none":
             raise ValueError(
                 "A text query needs a vision-language model. Choose clip, siglip, siglip2 or embeddinggemma."
+            )
+        if self.postprocess_mode == "stream" and (self.query or self.vlm_backend != "none"):
+            raise ValueError(
+                "postprocess_mode='stream' does not support --query or --vlm yet; "
+                "use --postprocess-mode off or offline."
             )
 
         detect_classes = self._allowed
@@ -685,6 +713,7 @@ class TrackflowPipeline:
         mask_resolver: MaskFallbackResolver | None = None,
         *,
         record_floorplan: bool = False,
+        id_offset: int = 0,
     ) -> tuple[FrameResult, list[Detection], list[int]]:
         start = time.perf_counter()
         raw = self.detector.detect(frame)
@@ -706,6 +735,9 @@ class TrackflowPipeline:
             ):
                 det.embedding = emb
         tracks = tracker.update(targets, frame_bgr=frame)
+        if id_offset > 0:
+            for tr in tracks:
+                tr.track_id += id_offset
         raw_track_ids = [int(tr.track_id) for tr in tracks]
         mask_events = (
             mask_resolver.observe(idx, frame, tracks) if mask_resolver is not None else []
@@ -718,7 +750,17 @@ class TrackflowPipeline:
                 else:
                     tr.world_xy = floorplan.project(tr.foot_point)
                     tr.zone = floorplan.locate_zone(tr.world_xy)
-        events = list(getattr(tracker, "last_events", ()))
+        raw_tracker_events = list(getattr(tracker, "last_events", ()))
+        if id_offset > 0 and raw_tracker_events:
+            events: list[dict[str, Any]] = []
+            for ev in raw_tracker_events:
+                shifted = dict(ev)
+                for key in ("track_id", "new_track_id", "previous_track_id"):
+                    if key in shifted and shifted[key] is not None:
+                        shifted[key] = int(shifted[key]) + id_offset
+                events.append(shifted)
+        else:
+            events = raw_tracker_events
         events.extend(mask_events)
         if counter is not None:
             # Raw tracker IDs: a Re-ID merge would join a track to a point from before it left.
@@ -1007,6 +1049,680 @@ class TrackflowPipeline:
             if written_frames == 0:
                 video_path.unlink(missing_ok=True)
 
+    def _run_supervised(
+        self,
+        source: str | Path | int,
+        *,
+        output_dir: str | Path | None,
+        skip: int,
+        fps: float | None,
+        max_frames: int | None,
+        save_video: bool,
+        export_set: set[str],
+        display: bool,
+        progress_callback: Callable[[int, int, float], None] | None,
+        roll_seconds: float | None,
+        roll_rows: int,
+        max_segments: int | None,
+        reconnect: bool,
+        read_timeout_s: float,
+        max_gap_s: float,
+        max_duration_s: float | None,
+        capture_factory: CaptureFactory | None,
+    ) -> RunSummary:
+        """Execute resilient 24/7 supervised tracking with optional atomic rolling segments."""
+        stride = skip + 1
+        start_wall_utc = _utc_iso()
+        is_live_src = _is_live_source(source) or (capture_factory is not None and reconnect)
+        effective_reconnect = reconnect if (_is_live_source(source) or capture_factory is not None) else False
+
+        with contextlib.ExitStack() as stack:
+            out_dir = stack.enter_context(_run_directory(output_dir))
+            stop = stack.enter_context(_stop_on_interrupt())
+
+            # Validate/initialize rolling output BEFORE starting capture so a non-empty
+            # directory fails fast.
+            rolling: RollingObservationWriter | None = None
+            if roll_seconds is not None:
+                rolling = RollingObservationWriter(
+                    out_dir,
+                    schema=STREAM_PARQUET_SCHEMA,
+                    roll_seconds=roll_seconds,
+                    roll_rows=roll_rows,
+                    max_segments=max_segments,
+                    source=_source_label(source),
+                    anonymize_mode=self.anonymize_mode,
+                    extra_manifest={
+                        "model": self.model_name,
+                        "tracker": self.tracker_name,
+                        "frame_stride": stride,
+                        "postprocess_mode": self.postprocess_mode,
+                    },
+                )
+
+            supervisor = stack.enter_context(
+                StreamSupervisor(
+                    source,
+                    fps=fps,
+                    open_timeout_s=read_timeout_s,
+                    read_timeout_s=read_timeout_s,
+                    max_gap_s=max_gap_s,
+                    drop_oldest=effective_reconnect,
+                    reconnect=effective_reconnect,
+                    is_live=is_live_src,
+                    max_frames=max_frames,
+                    max_duration_s=max_duration_s,
+                    capture_factory=capture_factory,
+                    stop_event=stop,
+                )
+            )
+
+            sink: ObservationWriter | None = None
+            writer_stack = stack.enter_context(contextlib.ExitStack())
+            extensions = {"parquet": "parquet", "jsonl": "jsonl", "csv": "csv", "mot": "txt"}
+            paths = (
+                {}
+                if roll_seconds is not None
+                else {
+                    fmt: out_dir / f"tracks.{ext}"
+                    for fmt, ext in extensions.items()
+                    if fmt in export_set
+                }
+            )
+            if paths:
+                sink = ObservationWriter(paths, writer_stack)
+
+            tracker: Tracker | None = None
+            card_index: TrackCardIndex | None = None
+            floorplan: FloorplanHomography | None = None
+            counter = self._new_counter()
+            mask_resolver = self._new_mask_resolver()
+
+            video_writer: cv2.VideoWriter | None = None
+            video_seg_seq = 0
+            video_seg_shape: tuple[int, int] | None = None
+            closed_video_segs: deque[str] = deque()
+            video_segments: list[dict[str, Any]] = []
+
+            def _close_video() -> None:
+                nonlocal video_writer, video_seg_shape
+                if video_writer is not None:
+                    video_writer.release()
+                    video_writer = None
+                    video_seg_shape = None
+
+            def _ensure_video(w: int, h: int, out_fps: float, frame_idx: int) -> cv2.VideoWriter:
+                nonlocal video_writer, video_seg_seq, video_seg_shape
+                if video_writer is not None and video_seg_shape == (w, h):
+                    if video_segments:
+                        video_segments[-1]["end_frame"] = int(frame_idx)
+                    return video_writer
+                _close_video()
+                fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+                video_seg_seq += 1
+                if roll_seconds is not None:
+                    seg_dir = out_dir / "segments"
+                    seg_dir.mkdir(parents=True, exist_ok=True)
+                    vpath = seg_dir / f"video_{video_seg_seq:06d}.mp4"
+                    rel_path = f"segments/{vpath.name}"
+                    closed_video_segs.append(rel_path)
+                    if max_segments is not None:
+                        while len(closed_video_segs) > max_segments:
+                            old_rel = closed_video_segs.popleft()
+                            (out_dir / old_rel).unlink(missing_ok=True)
+                            video_segments[:] = [s for s in video_segments if s["path"] != old_rel]
+                else:
+                    vpath = out_dir / (
+                        "annotated.mp4" if video_seg_seq == 1 else f"annotated_{video_seg_seq:06d}.mp4"
+                    )
+                    rel_path = vpath.name
+                vw = cv2.VideoWriter(str(vpath), fourcc, out_fps, (w, h))
+                if not vw.isOpened():
+                    vw.release()
+                    raise RuntimeError(f"Could not open MP4 video writer at {vpath}")
+                video_writer = vw
+                video_seg_shape = (w, h)
+                video_segments.append(
+                    {
+                        "path": rel_path,
+                        "start_frame": int(frame_idx),
+                        "end_frame": int(frame_idx),
+                        "width": int(w),
+                        "height": int(h),
+                    }
+                )
+                return vw
+
+            stack.callback(_close_video)
+
+            src_fps = float(fps or 30.0)
+            width = height = 0
+            id_offset = 0
+            max_local_id = 0
+            retired_cards_count = 0
+            use_stream_pp = self.postprocess_mode == "stream"
+            stream_pp: StreamingPostprocessor | None = None
+            pp_seen_counts: dict[int, int] = {}
+            last_final_ts: float | None = None
+
+            trails: dict[int, list[tuple[int, int]]] = {}
+            trail_last_ts: dict[int, float] = {}
+            recent_events: deque[dict[str, Any]] = deque(maxlen=500)
+            recent_counts: deque[int] = deque(maxlen=720)
+
+            total_dets = 0
+            recovered_count = 0
+            total_inf_ms = total_trk_ms = 0.0
+            observations = 0
+            processed = 0
+            seen_frames = 0
+            t_start = time.perf_counter()
+
+            def _emit_finalized(rows: list[dict[str, Any]]) -> None:
+                nonlocal observations, last_final_ts
+                if not rows:
+                    return
+                by_f: dict[int, list[dict[str, Any]]] = defaultdict(list)
+                for r in rows:
+                    by_f[int(r["frame_idx"])].append(r)
+                for f_i in sorted(by_f):
+                    f_rows = by_f[f_i]
+                    f_ts = float(f_rows[0]["timestamp_s"])
+                    f_dt = (
+                        stride / max(src_fps, 1e-3)
+                        if last_final_ts is None
+                        else min(max(f_ts - last_final_ts, 1e-6), max_gap_s)
+                    )
+                    last_final_ts = f_ts
+                    f_tracks: list[Track] = []
+                    for r in f_rows:
+                        tid = int(r["track_id"])
+                        if floorplan is not None:
+                            foot = (0.5 * (float(r["x1"]) + float(r["x2"])), float(r["y2"]))
+                            wxy, zone = floorplan.observe(tid, foot, dt_s=f_dt)
+                            r["world_x"] = round(float(wxy[0]), 3)
+                            r["world_y"] = round(float(wxy[1]), 3)
+                            r["zone"] = zone
+                        f_tracks.append(
+                            Track(
+                                track_id=tid,
+                                bbox=(float(r["x1"]), float(r["y1"]), float(r["x2"]), float(r["y2"])),
+                                confidence=float(r["confidence"]),
+                                class_id=int(r["class_id"]),
+                                class_name=str(r["class_name"]),
+                                zone=r["zone"],
+                            )
+                        )
+                    if counter is not None:
+                        for ev in counter.update(f_tracks, f_ts):
+                            ev_full = {"frame_idx": f_i, "timestamp_s": round(f_ts, 3), **ev}
+                            recent_events.append(ev_full)
+                            if rolling is not None:
+                                rolling.append_event(ev_full)
+                    if card_index is not None:
+                        for r in f_rows:
+                            tid = int(r["track_id"])
+                            card = card_index.cards.get(tid)
+                            bbox_t = (float(r["x1"]), float(r["y1"]), float(r["x2"]), float(r["y2"]))
+                            if card is None:
+                                from trackflow.types import TrackCard
+
+                                card = TrackCard(
+                                    track_id=tid,
+                                    class_name=str(r["class_name"]),
+                                    first_frame=f_i,
+                                    last_frame=f_i,
+                                    first_timestamp_s=f_ts,
+                                    last_timestamp_s=f_ts,
+                                    frame_count=1,
+                                    best_confidence=float(r["confidence"]),
+                                    best_frame=f_i,
+                                    best_bbox=bbox_t,
+                                )
+                                card_index.cards[tid] = card
+                            else:
+                                card.last_frame = f_i
+                                card.last_timestamp_s = f_ts
+                                card.frame_count += 1
+                                if float(r["confidence"]) > card.best_confidence:
+                                    card.best_confidence = float(r["confidence"])
+                                    card.best_frame = f_i
+                                    card.best_bbox = bbox_t
+                            z = r.get("zone")
+                            if z is not None:
+                                if z not in card.zones_visited:
+                                    card.zones_visited.append(z)
+                                card.dwell_seconds[z] = card.dwell_seconds.get(z, 0.0) + f_dt
+                    for r in f_rows:
+                        observations += 1
+                        if rolling is not None:
+                            rolled = rolling.append_track(r)
+                            if rolled and card_index is not None:
+                                if save_video:
+                                    _close_video()
+                                card_index.save_json(
+                                    out_dir / "track_cards.json",
+                                    reid_backend=self.reid_backend,
+                                    vlm_backend=self.vlm_backend,
+                                )
+                                rolling.write_manifest(
+                                    live=True,
+                                    health=supervisor.health().to_dict(),
+                                    line_counts=counter.counts if counter else {},
+                                    zone_dwell_totals_s=(
+                                        dict(floorplan.zone_dwell_totals_s) if floorplan else {}
+                                    ),
+                                )
+                        elif sink is not None:
+                            sink_rec = {
+                                k: v for k, v in r.items() if k not in ("wall_time_utc", "generation")
+                            }
+                            sink.append(sink_rec)
+                    recent_counts.append(len(f_rows))
+
+            pending_epoch_reset = False
+            last_processed_gen: int | None = None
+            delivered_pp_frame = 0
+
+            try:
+                for sf in supervisor:
+                    if stop.is_set():
+                        break
+                    seen_frames += 1
+                    # Latch epoch resets & forward supervisor lifecycle events BEFORE frame skipping
+                    # so `skip > 0` never discards a reconnect/resize epoch boundary.
+                    if sf.epoch_reset or (
+                        last_processed_gen is not None and sf.generation != last_processed_gen
+                    ):
+                        pending_epoch_reset = True
+                    for sup_ev in sf.events:
+                        ev_full = {
+                            "frame_idx": sf.frame_idx,
+                            "timestamp_s": round(sf.timestamp_s, 3),
+                            **sup_ev,
+                        }
+                        recent_events.append(ev_full)
+                        if rolling is not None:
+                            rolling.append_event(ev_full)
+                    if skip > 0 and (sf.frame_idx % stride != 0):
+                        continue
+
+                    frame_bgr = sf.frame_bgr
+                    h_now, w_now = frame_bgr.shape[:2]
+                    if tracker is None:
+                        width, height = w_now, h_now
+                        src_fps = sf.source_fps
+                        nominal_dt = stride / max(src_fps, 1e-3)
+                        tracker = self._new_tracker(nominal_dt)
+                        card_index = self._new_cards(
+                            tracker,
+                            stride,
+                            out_dir / "crops" if self.anonymize_mode == "none" else None,
+                            enable_online_reid_merge=False if use_stream_pp else None,
+                        )
+                        if self.homography is not None:
+                            floorplan = self.homography.fresh(
+                                max_trajectory_points=128 if roll_seconds is not None else None,
+                                max_trajectories=512 if roll_seconds is not None else None,
+                            )
+                        if use_stream_pp:
+                            buf = getattr(tracker, "track_buffer", None)
+                            stream_pp = StreamingPostprocessor(
+                                fps=src_fps,
+                                frame_width=width,
+                                frame_height=height,
+                                frame_stride=stride,
+                                allow_long_reid_merge=self.reid_merge,
+                                min_exit_gap_frames=max(8, ((buf or 0) + 1) * stride),
+                            )
+                    else:
+                        width, height = w_now, h_now
+
+                    assert card_index is not None
+                    nominal_dt = stride / max(src_fps, 1e-3)
+                    do_epoch_reset = pending_epoch_reset
+                    pending_epoch_reset = False
+                    last_processed_gen = sf.generation
+
+                    if do_epoch_reset:
+                        if stream_pp is not None:
+                            _emit_finalized(stream_pp.flush())
+                            stream_pp.frame_width = width
+                            stream_pp.frame_height = height
+                            pp_seen_counts.clear()
+                            last_final_ts = None
+                        id_offset += max(1, max_local_id)
+                        max_local_id = 0
+                        if hasattr(tracker, "reset"):
+                            tracker.reset()
+                        else:
+                            tracker = self._new_tracker(nominal_dt)
+                        if counter is not None:
+                            counter.reset_state()
+                        trails.clear()
+                        trail_last_ts.clear()
+                        if roll_seconds is not None and save_video:
+                            _close_video()
+                        eff_dt = nominal_dt
+                    else:
+                        eff_dt = (
+                            nominal_dt
+                            if not supervisor.is_live
+                            else min(max(sf.dt_s, 1e-6), max_gap_s)
+                        )
+
+                    fr, dets, raw_track_ids = self._process_frame(
+                        frame_bgr,
+                        sf.frame_idx,
+                        sf.timestamp_s,
+                        eff_dt,
+                        tracker,
+                        None if use_stream_pp else card_index,
+                        None if use_stream_pp else floorplan,
+                        None if use_stream_pp else counter,
+                        mask_resolver,
+                        record_floorplan=not use_stream_pp,
+                        id_offset=id_offset,
+                    )
+                    for rid in raw_track_ids:
+                        local_id = rid - id_offset
+                        if local_id > max_local_id:
+                            max_local_id = local_id
+
+                    tracks = fr.tracks
+                    total_dets += fr.num_detections
+                    total_inf_ms += fr.inference_ms
+                    total_trk_ms += fr.tracking_ms
+
+                    for ev in fr.events:
+                        ev_full = {
+                            "frame_idx": sf.frame_idx,
+                            "timestamp_s": round(sf.timestamp_s, 3),
+                            **ev,
+                        }
+                        recent_events.append(ev_full)
+                        if rolling is not None:
+                            rolling.append_event(ev_full)
+                            if ev.get("type") == "reid_cross_exit_merge":
+                                rolling.append_alias(
+                                    raw_track_id=int(ev["raw_track_id"]),
+                                    canonical_track_id=int(ev["canonical_track_id"]),
+                                    valid_from_frame=sf.frame_idx,
+                                    timestamp_s=sf.timestamp_s,
+                                    wall_time_utc=sf.wall_time_utc,
+                                    similarity=ev.get("similarity"),
+                                )
+
+                    if stream_pp is not None:
+                        obs_embs = _match_track_embeddings(
+                            tracks,
+                            dets,
+                            frame_bgr,
+                            self.reid_embedder,
+                            seen_counts=pp_seen_counts,
+                            sample_every=card_index.reid_sample_every,
+                        )
+                        # On live streams with drop-oldest backpressure, feed a sequential delivered
+                        # frame index so dropped frames are not synthesized as occlusion gaps.
+                        pp_f_idx = delivered_pp_frame if supervisor.is_live else sf.frame_idx
+                        delivered_pp_frame += stride
+                        raw_recs: list[dict[str, Any]] = []
+                        for tr in tracks:
+                            if tr.recovered:
+                                recovered_count += 1
+                            rec = tr.to_record(pp_f_idx, sf.timestamp_s)
+                            rec["x1"], rec["y1"], rec["x2"], rec["y2"] = tr.bbox
+                            raw_recs.append(rec)
+                        warp = getattr(tracker, "last_cmc_warp", None)
+                        committed = stream_pp.push(
+                            pp_f_idx,
+                            sf.timestamp_s,
+                            raw_recs,
+                            obs_embs,
+                            warp,
+                            wall_time_utc=sf.wall_time_utc,
+                            generation=sf.generation,
+                        )
+                        _emit_finalized(committed)
+                    else:
+                        observations += len(tracks)
+                        for tr in tracks:
+                            if tr.recovered:
+                                recovered_count += 1
+                            rec = tr.to_record(sf.frame_idx, sf.timestamp_s)
+                            if rolling is not None:
+                                rec["wall_time_utc"] = sf.wall_time_utc
+                                rec["generation"] = int(sf.generation)
+                                rolled = rolling.append_track(rec)
+                                if rolled:
+                                    if save_video:
+                                        _close_video()
+                                    card_index.save_json(
+                                        out_dir / "track_cards.json",
+                                        reid_backend=self.reid_backend,
+                                        vlm_backend=self.vlm_backend,
+                                    )
+                                    rolling.write_manifest(
+                                        live=True,
+                                        health=supervisor.health().to_dict(),
+                                        line_counts=counter.counts if counter else {},
+                                        zone_dwell_totals_s=(
+                                            dict(floorplan.zone_dwell_totals_s) if floorplan else {}
+                                        ),
+                                    )
+                            elif sink is not None:
+                                sink.append(rec)
+
+                            if save_video or display:
+                                fx, fy = tr.foot_point
+                                trail = trails.setdefault(tr.track_id, [])
+                                trail.append((int(round(fx)), int(round(fy))))
+                                del trail[:-48]
+                                trail_last_ts[tr.track_id] = sf.timestamp_s
+
+                        recent_counts.append(len(tracks))
+                    processed += 1
+
+                    # Periodic bounded-memory pruning for 24/7 stability.
+                    if processed % 60 == 0:
+                        if pp_seen_counts:
+                            active_raw = set(raw_track_ids)
+                            for k in [k for k in pp_seen_counts if k not in active_raw]:
+                                del pp_seen_counts[k]
+                        if counter is not None:
+                            counter.prune_inactive(sf.timestamp_s, max_idle_s=60.0)
+                        if trails:
+                            cutoff_ts = sf.timestamp_s - 60.0
+                            stale_t = [tid for tid, ts_v in trail_last_ts.items() if ts_v < cutoff_ts]
+                            for tid in stale_t:
+                                trails.pop(tid, None)
+                                trail_last_ts.pop(tid, None)
+                        if roll_seconds is not None:
+                            evicted = card_index.prune_inactive(
+                                sf.frame_idx,
+                                max_idle_frames=max(300, int(src_fps * 60)),
+                                max_cards=1024,
+                            )
+                            if evicted:
+                                retired_cards_count += len(evicted)
+                                assert rolling is not None
+                                rolling.append_retired_cards(
+                                    [c.to_dict(include_embedding=True) for c in evicted]
+                                )
+                            assert rolling is not None
+                            if rolling.maybe_rotate(
+                                health=supervisor.health().to_dict(),
+                                line_counts=counter.counts if counter else {},
+                                zone_dwell_totals_s=(
+                                    dict(floorplan.zone_dwell_totals_s) if floorplan else {}
+                                ),
+                            ):
+                                if save_video:
+                                    _close_video()
+                                card_index.save_json(
+                                    out_dir / "track_cards.json",
+                                    reid_backend=self.reid_backend,
+                                    vlm_backend=self.vlm_backend,
+                                )
+
+                    elapsed_now = max(time.perf_counter() - t_start, 1e-6)
+                    live_fps = processed / elapsed_now
+
+                    if save_video or display:
+                        coasting = (
+                            tracker.coasting_tracks(3) if hasattr(tracker, "coasting_tracks") else []
+                        )
+                        if id_offset > 0:
+                            for c in coasting:
+                                c.track_id += id_offset
+                        for c in coasting:
+                            cid = (
+                                mask_resolver.resolve_id(sf.frame_idx, c.track_id)
+                                if mask_resolver is not None
+                                else c.track_id
+                            )
+                            c.track_id = card_index.canonical_id(cid)
+                        anon_frame = self.anonymizer.apply(
+                            frame_bgr, tracks, detections=dets, coasting=coasting
+                        )
+                        rendered = draw_tracks(
+                            anon_frame,
+                            tracks,
+                            coasting=coasting,
+                            trails=trails,
+                            fps=live_fps,
+                            query=self.query,
+                            anonymize_mode=self.anonymize_mode,
+                            lines=self.lines,
+                            line_counts=counter.counts if counter else None,
+                        )
+                        if save_video:
+                            vw = _ensure_video(w_now, h_now, src_fps / max(1, stride), sf.frame_idx)
+                            vw.write(rendered)
+                        if display:
+                            try:
+                                cv2.imshow("Trackflow", rendered)
+                                if cv2.waitKey(1) & 0xFF == ord("q"):
+                                    break
+                            except cv2.error:
+                                display = False
+
+                    if progress_callback is not None:
+                        progress_callback(processed, max_frames or 0, live_fps)
+            finally:
+                _close_video()
+                if display:
+                    with contextlib.suppress(cv2.error):
+                        cv2.destroyAllWindows()
+
+            if processed == 0:
+                if stop.is_set():
+                    raise KeyboardInterrupt
+                raise RuntimeError(f"No readable frames in {_source_label(source)}")
+
+            if stream_pp is not None:
+                _emit_finalized(stream_pp.flush())
+
+            assert tracker is not None and card_index is not None
+            writer_stack.close()
+            health_dict = supervisor.health().to_dict()
+            output_files = {fmt: str(path) for fmt, path in paths.items()}
+
+            if rolling is not None:
+                if video_segments:
+                    rolling._extra_manifest["video_segments"] = list(video_segments)
+                manifest_path = rolling.close(
+                    health=health_dict,
+                    line_counts=counter.counts if counter else {},
+                    zone_dwell_totals_s=dict(floorplan.zone_dwell_totals_s) if floorplan else {},
+                )
+                output_files["manifest"] = str(manifest_path)
+            elif save_video and (out_dir / "annotated.mp4").is_file():
+                output_files["video"] = str(out_dir / "annotated.mp4")
+
+            cards_path = out_dir / "track_cards.json"
+            card_index.save_json(
+                cards_path, reid_backend=self.reid_backend, vlm_backend=self.vlm_backend
+            )
+            output_files["track_cards"] = str(cards_path)
+
+            events_list = list(recent_events)
+            events_path = out_dir / "events.json"
+            events_path.write_text(json.dumps(events_list, indent=2), encoding="utf-8")
+            output_files["events"] = str(events_path)
+
+            if floorplan is not None:
+                fp_png = floorplan.render_floorplan(out_dir / "floorplan.png")
+                fp_json = out_dir / "homography.json"
+                floorplan.save_json(fp_json)
+                output_files["floorplan"] = str(fp_png)
+                output_files["homography"] = str(fp_json)
+
+            elapsed_s = max(time.perf_counter() - t_start, 1e-6)
+            summary = RunSummary(
+                source=_source_label(source),
+                model=self.model_name,
+                model_revision=getattr(self.detector, "revision", None),
+                precision=getattr(self.detector, "precision", None),
+                tracking_threshold=self.threshold,
+                tracker=getattr(tracker, "name", type(tracker).__name__)
+                if self.tracker_factory
+                else self.tracker_name,
+                postprocessed=use_stream_pp,
+                device=getattr(self.detector, "active_provider", "custom"),
+                total_frames=seen_frames,
+                processed_frames=processed,
+                source_fps=src_fps,
+                avg_fps=processed / elapsed_s,
+                avg_inference_ms=total_inf_ms / processed,
+                avg_tracking_ms=total_trk_ms / processed,
+                total_detections=total_dets,
+                total_track_observations=observations,
+                frame_stride=stride,
+                unique_tracks=retired_cards_count + len(card_index.cards),
+                recovered_tracks=recovered_count,
+                reid_merges=card_index.reid_merges,
+                elapsed_s=elapsed_s,
+                frame_width=video_segments[0]["width"] if video_segments else width,
+                frame_height=video_segments[0]["height"] if video_segments else height,
+                classes=self.classes,
+                query=self.query,
+                anonymize_mode=self.anonymize_mode,
+                output_files=output_files,
+                zone_dwell_totals_s=(
+                    dict(floorplan.zone_dwell_totals_s) if floorplan is not None else {}
+                ),
+                line_counts=counter.counts if counter else {},
+                mask_fallback=(
+                    {
+                        "backend": self.mask_fallback_backend,
+                        **mask_resolver.stats.to_dict(),
+                    }
+                    if mask_resolver is not None
+                    else None
+                ),
+                start_wall_time_utc=start_wall_utc,
+                stream_health=health_dict,
+                video_segments=list(video_segments) if video_segments else None,
+            )
+
+            if "html" in export_set:
+                html_path = write_run_report(
+                    summary,
+                    list(recent_counts),
+                    events_list,
+                    card_index.sorted_cards(),
+                    out_dir / "report.html",
+                )
+                summary.output_files["html"] = str(html_path)
+
+            summary_path = out_dir / "summary.json"
+            summary.output_files["summary"] = str(summary_path)
+            tmp_summary = out_dir / ".summary.tmp"
+            tmp_summary.write_text(json.dumps(summary.to_dict(), indent=2), encoding="utf-8")
+            tmp_summary.replace(summary_path)
+            return summary
+
     def run(
         self,
         source: str | Path | int,
@@ -1019,6 +1735,14 @@ class TrackflowPipeline:
         exports: Sequence[str] = ("parquet", "jsonl", "html"),
         display: bool = False,
         progress_callback: Callable[[int, int, float], None] | None = None,
+        roll_seconds: float | None = None,
+        roll_rows: int = 50_000,
+        max_segments: int | None = None,
+        reconnect: bool = True,
+        read_timeout_s: float = 5.0,
+        max_gap_s: float = 2.0,
+        max_duration_s: float | None = None,
+        capture_factory: CaptureFactory | None = None,
     ) -> RunSummary:
         """Execute tracking on ``source`` and write requested artifacts into ``output_dir``.
 
@@ -1027,7 +1751,7 @@ class TrackflowPipeline:
         """
         if skip < 0 or (max_frames is not None and max_frames < 1):
             raise ValueError("skip must be nonnegative and max_frames must be positive.")
-        if self.postprocess and _is_live_source(source):
+        if self.postprocess and (_is_live_source(source) or roll_seconds is not None):
             raise ValueError("--postprocess requires a recorded video file or image directory.")
         if isinstance(exports, str):
             exports = exports.split(",")
@@ -1035,6 +1759,32 @@ class TrackflowPipeline:
         unknown = export_set - {"parquet", "jsonl", "csv", "mot", "html"}
         if unknown:
             raise ValueError(f"Unknown export format(s): {', '.join(sorted(unknown))}")
+
+        if (
+            self.postprocess_mode == "stream"
+            or roll_seconds is not None
+            or capture_factory is not None
+            or _is_stream_url(source)
+        ):
+            return self._run_supervised(
+                source,
+                output_dir=output_dir,
+                skip=skip,
+                fps=fps,
+                max_frames=max_frames,
+                save_video=save_video,
+                export_set=export_set,
+                display=display,
+                progress_callback=progress_callback,
+                roll_seconds=roll_seconds,
+                roll_rows=roll_rows,
+                max_segments=max_segments,
+                reconnect=reconnect,
+                read_timeout_s=read_timeout_s,
+                max_gap_s=max_gap_s,
+                max_duration_s=max_duration_s,
+                capture_factory=capture_factory,
+            )
         stride = skip + 1
         with contextlib.ExitStack() as stack:
             out_dir = stack.enter_context(_run_directory(output_dir))

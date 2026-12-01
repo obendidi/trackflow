@@ -78,6 +78,10 @@ sam2 = [
 display = [
   "opencv-python>=4.9",
 ]
+mcp = [
+  "duckdb>=1.3",
+  "mcp>=1.8",
+]
 dev = [
   "pytest>=8.0",
   "ruff>=0.6",
