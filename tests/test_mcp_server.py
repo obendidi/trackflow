@@ -26,6 +26,8 @@ from trackflow import (
 from trackflow.cli import app
 from trackflow.mcp_server import TrackflowQueryService, create_mcp_server
 
+pytest.importorskip("duckdb")
+
 
 def _make_video(path: Path, n_frames: int = 20, w: int = 160, h: int = 120, fps: float = 10.0) -> Path:
     rng = np.random.default_rng(123)
@@ -370,6 +372,7 @@ def test_mcp_query_retries_on_concurrent_rolling_eviction(
 
 
 def test_mcp_fastmcp_server_registers_all_6_tools_and_cli_help(tmp_path: Path) -> None:
+    pytest.importorskip("mcp")
     server = create_mcp_server(tmp_path)
     tool_names = {t.name for t in server._tool_manager.list_tools()}
     assert tool_names == {

@@ -104,7 +104,7 @@ Issues = "https://github.com/obendidi/trackflow/issues"
 [tool.maturin]
 python-source = "src"
 module-name = "trackflow._native"
-features = ["pyo3/extension-module"]
+features = ["python", "pyo3/extension-module"]
 strip = true
 include = ["LICENSE", "README.md", "Cargo.lock"]
 

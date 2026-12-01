@@ -3,108 +3,271 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<meta name="description" content="In-browser people and object tracking with Apache-2.0 ONNX detectors (RF-DETR, RT-DETRv2) and ByteTrack. Runs locally in WebGPU or WASM; video never leaves your device." />
+<meta name="description" content="Zero-install, zero-upload local video tracking studio in the browser. Powered by Trackflow's Rust-WASM core (NLTrack, ByteTrack, offline post-processing) and WebGPU/WASM ONNX detectors." />
 <link rel="canonical" href="https://obendidi.github.io/trackflow/" />
 <link rel="alternate" type="text/plain" href="llms.txt" title="LLM-friendly documentation" />
 <meta property="og:type" content="website" />
 <meta property="og:url" content="https://obendidi.github.io/trackflow/" />
-<meta property="og:title" content="Trackflow — Local WebGPU People &amp; Object Tracking" />
-<meta property="og:description" content="Apache-2.0 multi-object tracking in Python and the browser. Run RF-DETR / RT-DETRv2 + ByteTrack locally in WebGPU or WASM, with CLI text search, ID-switch inspector, and floorplan projection." />
+<meta property="og:title" content="Trackflow Studio — Local Rust-WASM + WebGPU Video Tracking" />
+<meta property="og:description" content="Zero-upload browser video tracking studio. Run Apache-2.0 ONNX detectors with Trackflow's shared Rust-WASM NLTrack & ByteTrack core, line counting, privacy anonymization, and offline post-processing." />
 <meta property="og:image" content="https://obendidi.github.io/trackflow/og-card.png" />
 <meta property="og:image:width" content="1280" />
 <meta property="og:image:height" content="640" />
-<meta property="og:image:alt" content="Trackflow tracking people in real time with Apache-2.0 ONNX detectors and ByteTrack" />
+<meta property="og:image:alt" content="Trackflow Browser Studio tracking people locally in WebGPU and Rust-WASM" />
 <meta name="twitter:card" content="summary_large_image" />
-<meta name="twitter:title" content="Trackflow — Local WebGPU People &amp; Object Tracking" />
-<meta name="twitter:description" content="Apache-2.0 multi-object tracking in Python and the browser. Everything runs locally in WebGPU or WASM; video never leaves your device." />
+<meta name="twitter:title" content="Trackflow Studio — Local Rust-WASM + WebGPU Video Tracking" />
+<meta name="twitter:description" content="Zero-upload browser video tracking studio powered by Trackflow's Rust-WASM core and WebGPU ONNX detectors." />
 <meta name="twitter:image" content="https://obendidi.github.io/trackflow/og-card.png" />
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%23059669'/><circle cx='16' cy='16' r='8' fill='none' stroke='%23e6eefc' stroke-width='2.5'/><circle cx='16' cy='16' r='3' fill='%2334d399'/></svg>" />
-<title>Trackflow — Browser Demo</title>
-<style>
-  :root {
-    --bg: #080c18; --panel: #11182c; --border: #233154;
-    --text: #e6eefc; --muted: #8ea1c4; --accent: #34d399; --sky: #38bdf8;
-  }
-  * { box-sizing: border-box; }
-  body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
-  .wrap { max-width: 1060px; margin: 0 auto; padding: 24px 20px 48px; }
-  header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 20px; }
-  h1 { margin: 0; font-size: 24px; }
-  .badge { font-size: 12px; background: #0d3b2e; color: var(--accent); padding: 4px 10px; border-radius: 999px; font-weight: 600; }
-  .header-links { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .gh-link { font-size: 12px; color: var(--text); text-decoration: none; background: #1a294d; border: 1px solid #2e457a; padding: 4px 10px; border-radius: 999px; font-weight: 600; }
-  .gh-link:hover { border-color: var(--sky); color: var(--sky); }
-  .sub { color: var(--muted); font-size: 14px; margin: 6px 0 0; }
-  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 16px; margin-bottom: 16px; }
-  .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
-  button, select, label.file-btn { background: #1a294d; border: 1px solid #2e457a; color: var(--text); padding: 8px 13px; border-radius: 9px; font-size: 13px; font-weight: 600; cursor: pointer; }
-  button.primary { background: #059669; border-color: #10b981; }
-  input[type=file] { display: none; }
-  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin: 14px 0; }
-  .stat { background: #0b1222; border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; }
-  .stat .k { font-size: 11px; color: var(--muted); text-transform: uppercase; }
-  .stat .v { font-size: 22px; font-weight: 700; color: var(--sky); margin-top: 2px; }
-  canvas { width: 100%; background: #050811; border-radius: 10px; border: 1px solid var(--border); display: block; }
-  video { display: none; }
-  .status { font-size: 13px; color: var(--muted); margin-top: 10px; }
-  code { color: #bae6fd; }
-</style>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%23059669'/><circle cx='16' cy='16' r='8' fill='none' stroke='%23ffffff' stroke-width='2.5'/><circle cx='16' cy='16' r='3' fill='%236ee7b7'/></svg>" />
+<title>Trackflow Studio — Browser Video Tracking</title>
+<script>
+  (function () {
+    try {
+      var saved = localStorage.getItem('trackflow-theme');
+      var dark = saved ? saved === 'dark' : window.matchMedia('(prefers-color-scheme: dark)').matches;
+      if (dark) document.documentElement.classList.add('dark');
+    } catch (_) {}
+  })();
+</script>
+<link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
-<div class="wrap">
-  <header>
-    <div>
-      <h1>Trackflow</h1>
-      <p class="sub">In-browser people and object tracking with ONNX models and ByteTrack. Everything runs locally in WebGPU or WASM; video never leaves your device.</p>
+<div class="studio-shell">
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
+          <rect width="32" height="32" rx="8" fill="#059669" />
+          <circle cx="16" cy="16" r="8" fill="none" stroke="#ffffff" stroke-width="2.5" />
+          <circle cx="16" cy="16" r="3" fill="#6ee7b7" />
+        </svg>
+        <span>Trackflow Studio</span>
+      </div>
+      <span class="pill success" id="runtimePill">Rust-WASM · Ready</span>
     </div>
-    <div class="header-links">
-      <span class="badge">WebGPU / WASM · Local only</span>
-      <a class="gh-link" href="docs/">Docs</a>
-      <a class="gh-link" href="https://github.com/obendidi/trackflow" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
-      <a class="gh-link" href="https://pypi.org/project/trackflow-python/" target="_blank" rel="noopener noreferrer">PyPI ↗</a>
+    <div class="topbar-right">
+      <button class="icon-btn" id="themeToggle" type="button" aria-label="Toggle light and dark theme">Theme</button>
+      <a class="nav-link" href="docs/">Docs</a>
+      <a class="nav-link hide-mobile" href="https://github.com/obendidi/trackflow" target="_blank" rel="noopener noreferrer">GitHub</a>
+      <a class="nav-link hide-mobile" href="https://pypi.org/project/trackflow-python/" target="_blank" rel="noopener noreferrer">PyPI</a>
     </div>
   </header>
 
-  <div class="panel">
-    <div class="controls">
-      <button id="webcamBtn" class="primary">Start Webcam</button>
-      <label class="file-btn">Load Video File <input id="videoFile" type="file" accept="video/*" /></label>
-      <button id="stopBtn">Stop</button>
-      <select id="modelSelect" title="Detector model">
-        <option value="onnx-community/rfdetr_nano-ONNX" selected>RF-DETR Nano (WebGPU, fast)</option>
-        <option value="onnx-community/yolo26n-ONNX">YOLO26 Nano (9.9 MB FP32, AGPL-3.0)</option>
-        <option value="onnx-community/rfdetr_base-ONNX">RF-DETR Base (WebGPU, higher accuracy)</option>
-        <option value="onnx-community/rtdetr_v2_r18vd-ONNX">RT-DETRv2 R18 (WASM)</option>
-      </select>
-      <select id="privacySelect" title="Privacy anonymization mode">
-        <option value="none" selected>Privacy: Off</option>
-        <option value="face-blur">Privacy: Head Blur (top of each person box)</option>
-        <option value="blur">Privacy: Full Blur</option>
-        <option value="skeleton">Privacy: Stick Figures Only (no video pixels)</option>
-      </select>
-      <label style="font-size:13px; color:var(--muted);">
-        <input id="peopleOnly" type="checkbox" checked /> People only
-      </label>
-      <label style="font-size:13px; color:var(--muted);">
-        Conf <input id="threshSlider" type="range" min="0.2" max="0.85" step="0.05" value="0.45" />
-        <span id="threshVal">0.45</span>
-      </label>
-      <button id="exportBtn">Export JSONL</button>
-    </div>
+  <main class="workspace">
+    <section class="stage-col" aria-label="Video tracking stage">
+      <div class="stage-frame" id="stageFrame">
+        <video id="video" playsinline muted></video>
+        <canvas id="canvas" width="960" height="540"></canvas>
+        <div class="draw-hint-banner" id="drawHint">Drag on the video to draw a counting line (Esc to cancel)</div>
 
-    <div class="stats">
-      <div class="stat"><div class="k">Speed (FPS)</div><div class="v" id="fpsVal">—</div></div>
-      <div class="stat"><div class="k">Active Tracks</div><div class="v" id="activeVal">0</div></div>
-      <div class="stat"><div class="k">Unique IDs</div><div class="v" id="uniqueVal">0</div></div>
-      <div class="stat"><div class="k">Runtime</div><div class="v" id="deviceVal">READY</div></div>
-    </div>
+        <div class="drop-overlay" id="dropOverlay">
+          <div class="drop-icon" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="23 7 16 12 23 17 23 7" />
+              <rect x="1" y="5" width="15" height="14" rx="2" />
+            </svg>
+          </div>
+          <h1 class="drop-title">Drop an MP4 or WebM video to track locally</h1>
+          <p class="drop-sub">Runs in WebGPU and Trackflow's Rust-WASM core. Footage never leaves your browser.</p>
+          <div class="drop-actions">
+            <label class="file-trigger primary" for="videoFile">Open video</label>
+            <button class="btn" id="webcamBtn" type="button">Use webcam</button>
+          </div>
+          <input id="videoFile" type="file" accept="video/*" />
+        </div>
+      </div>
 
-    <video id="video" playsinline muted loop></video>
-    <canvas id="canvas" width="960" height="540"></canvas>
-    <div class="status" id="status">Pick Webcam or Load Video File to start. For the CLI, text search, and floorplan projection, run <code>uvx trackflow-python run video.mp4</code>.</div>
-  </div>
+      <div class="transport-bar">
+        <div class="transport-group">
+          <button class="btn sm primary" id="playPauseBtn" type="button" disabled>Play</button>
+          <button class="btn sm" id="stopBtn" type="button" disabled>Stop</button>
+          <button class="btn sm" id="recordBtn" type="button" disabled title="Record annotated canvas video">Record</button>
+          <label class="file-trigger btn sm" for="videoFile" title="Load a local video file">Open</label>
+        </div>
+
+        <div class="scrubber-wrap">
+          <input id="scrubber" type="range" min="0" max="1000" value="0" disabled aria-label="Video timeline" />
+          <span class="time-readout tnum" id="timeVal">0:00 / 0:00</span>
+        </div>
+
+        <div class="telemetry tnum">
+          <div class="metric"><span class="metric-label">FPS</span><span class="metric-val" id="fpsVal">—</span></div>
+          <div class="metric"><span class="metric-label">Active</span><span class="metric-val" id="activeVal">0</span></div>
+          <div class="metric"><span class="metric-label">IDs</span><span class="metric-val" id="uniqueVal">0</span></div>
+          <div class="metric"><span class="metric-label">Frame</span><span class="metric-val" id="frameVal">0</span></div>
+        </div>
+      </div>
+
+      <div class="status-row">
+        <span class="status-text" id="status">Drop a local video or start your webcam.</span>
+        <span class="pill" id="postprocPill" style="display:none;">Post-processed</span>
+      </div>
+    </section>
+
+    <aside class="inspector" aria-label="Studio controls">
+      <div class="tab-bar" role="tablist">
+        <button class="tab-btn active" role="tab" aria-selected="true" data-tab="track" type="button">Track</button>
+        <button class="tab-btn" role="tab" aria-selected="false" data-tab="tools" type="button">Lines &amp; Privacy</button>
+        <button class="tab-btn" role="tab" aria-selected="false" data-tab="export" type="button">Export</button>
+      </div>
+
+      <!-- TAB 1: TRACK -->
+      <div class="tab-panel active" id="panel-track" role="tabpanel">
+        <div class="section">
+          <div class="field">
+            <label class="field-label" for="modelSelect">Detector model</label>
+            <select id="modelSelect">
+              <option value="onnx-community/rfdetr_nano-ONNX" selected>RF-DETR Nano (WebGPU, fast)</option>
+              <option value="obendidi/dfine-s-person-ONNX">D-FINE-S Person (crowds, person only)</option>
+              <option value="obendidi/dfine-s-crowd-ONNX">D-FINE-S Crowd (dense crowds, person only)</option>
+              <option value="onnx-community/dfine_n_coco-ONNX">D-FINE Nano (15 MB COCO)</option>
+              <option value="onnx-community/rfdetr_base-ONNX">RF-DETR Base (higher accuracy)</option>
+              <option value="onnx-community/rtdetr_v2_r18vd-ONNX">RT-DETRv2 R18 (WASM)</option>
+              <option value="onnx-community/yolo26n-ONNX">YOLO26 Nano (9.9 MB, AGPL-3.0)</option>
+            </select>
+            <p class="field-hint" id="modelMeta">384×384 · Apache-2.0 · Cached locally after first load.</p>
+          </div>
+
+          <div class="field">
+            <span class="field-label">Tracker engine (Rust-WASM)</span>
+            <div class="segmented" role="group" aria-label="Tracker algorithm">
+              <button class="seg-btn active" type="button" data-tracker="nltrack">NLTrack</button>
+              <button class="seg-btn" type="button" data-tracker="bytetrack">ByteTrack</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <div class="field-row">
+              <label class="field-label" for="threshSlider">Confidence threshold</label>
+              <span class="tnum mono" id="threshVal">0.45</span>
+            </div>
+            <input id="threshSlider" type="range" min="0.20" max="0.85" step="0.05" value="0.45" />
+          </div>
+
+          <label class="switch-row">
+            <span>People only</span>
+            <input id="peopleOnly" type="checkbox" checked />
+          </label>
+
+          <label class="switch-row">
+            <span>Show motion trails</span>
+            <input id="showTrails" type="checkbox" checked />
+          </label>
+        </div>
+
+        <div class="section">
+          <div class="section-head">
+            <h2 class="section-title">Offline post-processing</h2>
+            <span class="pill" id="ppBadge">Idle</span>
+          </div>
+          <label class="switch-row">
+            <span>Auto-run when video ends</span>
+            <input id="autoPostproc" type="checkbox" checked />
+          </label>
+          <button class="btn block" id="runPostprocBtn" type="button" disabled>Run post-process pass</button>
+          <div class="summary-box" id="ppSummary" style="display:none;">
+            <div class="summary-grid tnum">
+              <div class="summary-item"><span>Tracks</span><strong id="ppTracks">—</strong></div>
+              <div class="summary-item"><span>Merges</span><strong id="ppMerges">0</strong></div>
+              <div class="summary-item"><span>Interpolated</span><strong id="ppInterp">0</strong></div>
+              <div class="summary-item"><span>Runtime</span><strong id="ppMs">—</strong></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 2: LINES & PRIVACY -->
+      <div class="tab-panel" id="panel-tools" role="tabpanel">
+        <div class="section">
+          <div class="field">
+            <label class="field-label" for="privacySelect">Privacy anonymization</label>
+            <select id="privacySelect">
+              <option value="none" selected>Off</option>
+              <option value="face-blur">Head blur (top 30% of each box)</option>
+              <option value="blur">Full body blur</option>
+              <option value="pixelate">Pixelate</option>
+              <option value="skeleton">Stick figures only (no video pixels)</option>
+            </select>
+            <p class="field-hint">Masks every detected person box, including unconfirmed and coasting boxes.</p>
+          </div>
+        </div>
+
+        <div class="section">
+          <div class="section-head">
+            <h2 class="section-title">Counting lines</h2>
+            <div class="transport-group">
+              <button class="btn sm" id="drawLineBtn" type="button">Draw line</button>
+              <button class="btn sm" id="clearLinesBtn" type="button" disabled>Clear</button>
+            </div>
+          </div>
+          <div class="line-list" id="lineList">
+            <p class="field-hint" id="lineEmpty">Click Draw line, then drag across the video to count directional crossings.</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 3: EXPORT -->
+      <div class="tab-panel" id="panel-export" role="tabpanel">
+        <div class="section">
+          <h2 class="section-title">Session summary</h2>
+          <div class="summary-box tnum">
+            <div class="summary-grid">
+              <div class="summary-item"><span>Observations</span><strong id="expRows">0</strong></div>
+              <div class="summary-item"><span>Unique IDs</span><strong id="expTracks">0</strong></div>
+              <div class="summary-item"><span>Crossings</span><strong id="expCrossings">0</strong></div>
+              <div class="summary-item"><span>State</span><strong id="expState">Raw</strong></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="section">
+          <h2 class="section-title">Local downloads</h2>
+          <div class="export-list">
+            <div class="export-item">
+              <div class="export-meta">
+                <span class="export-title">JSONL</span>
+                <span class="export-desc mono">tracks.jsonl</span>
+              </div>
+              <button class="btn sm" id="exportJsonlBtn" type="button" disabled>Download</button>
+            </div>
+
+            <div class="export-item">
+              <div class="export-meta">
+                <span class="export-title">CSV</span>
+                <span class="export-desc mono">tracks.csv</span>
+              </div>
+              <button class="btn sm" id="exportCsvBtn" type="button" disabled>Download</button>
+            </div>
+
+            <div class="export-item">
+              <div class="export-meta">
+                <span class="export-title">MOTChallenge</span>
+                <span class="export-desc mono">tracks.txt</span>
+              </div>
+              <button class="btn sm" id="exportMotBtn" type="button" disabled>Download</button>
+            </div>
+
+            <div class="export-item">
+              <div class="export-meta">
+                <span class="export-title">Annotated video</span>
+                <span class="export-desc" id="videoExportDesc">Record canvas playback locally</span>
+              </div>
+              <button class="btn sm" id="exportVideoBtn" type="button" disabled>Download</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="section">
+          <div class="cli-note">
+            Need Parquet, Re-ID, or text search? Run <code>uvx trackflow-python run video.mp4</code> locally.
+          </div>
+        </div>
+      </div>
+    </aside>
+  </main>
 </div>
+
 <script type="module" src="./app.js"></script>
-<!-- Cloudflare Web Analytics --><script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "c553fb9ef74f4fc19894515665322071"}'></script><!-- End Cloudflare Web Analytics -->
+<!-- Cloudflare Web Analytics --><script type="module" src="https://static.cloudflareinsights.com/beacon.min.js" data-cf-beacon='{"token": "c553fb9ef74f4fc19894515665322071"}'></script><!-- End Cloudflare Web Analytics -->
 </body>
 </html>

@@ -1,18 +1,35 @@
-//! Native Rust/PyO3 accelerator module (`trackflow._native`) bundled into all Trackflow wheels.
+//! Trackflow native Rust core shared across Python (`trackflow._native`) and Browser (WASM).
 
+pub mod byte_core;
+pub mod core_types;
+pub mod iou;
+pub mod kalman;
+pub mod lap;
+pub mod nl_core;
+pub mod postproc_core;
+
+#[cfg(feature = "wasm")]
+pub mod wasm_api;
+
+#[cfg(feature = "python")]
 mod detr;
+#[cfg(feature = "python")]
 mod image;
+#[cfg(feature = "python")]
 mod interop;
-mod iou;
-mod kalman;
-mod lap;
+#[cfg(feature = "python")]
 mod multicam;
+#[cfg(feature = "python")]
 mod nltrack;
+#[cfg(feature = "python")]
 mod postproc;
+#[cfg(feature = "python")]
 mod trackers;
 
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
 
+#[cfg(feature = "python")]
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(detr::postprocess_detr_outputs, m)?)?;

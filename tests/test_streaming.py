@@ -440,15 +440,17 @@ def test_rtsp_refused_connection_and_read_error_never_leak_credentials() -> None
     import sys
 
     code = (
+        "import tempfile\n"
+        "from pathlib import Path\n"
         "from trackflow.pipeline import TrackflowPipeline\n"
-        "from trackflow.types import Detection\n"
         "class _D:\n"
         "    def detect(self, f): return []\n"
         "pipe = TrackflowPipeline(detector=_D())\n"
-        "try:\n"
-        "    pipe.run('rtsp://alice:s3cr3t@127.0.0.1:19999/live?token=tok_xyz', reconnect=False, save_video=False, read_timeout_s=0.3)\n"
-        "except RuntimeError as exc:\n"
-        "    print('ERR:', exc)\n"
+        "with tempfile.TemporaryDirectory() as td:\n"
+        "    try:\n"
+        "        pipe.run('rtsp://alice:s3cr3t@127.0.0.1:19999/live?token=tok_xyz', output_dir=Path(td) / 'out', reconnect=False, save_video=False, read_timeout_s=0.3)\n"
+        "    except RuntimeError as exc:\n"
+        "        print('ERR:', exc)\n"
     )
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert res.returncode == 0

@@ -9,13 +9,23 @@ publish = false
 [lib]
 name = "_native"
 path = "rust/src/lib.rs"
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+python = ["dep:pyo3"]
+wasm = []
 
 [dependencies]
-pyo3 = { version = "0.30", features = ["extension-module", "abi3-py310"] }
+pyo3 = { version = "0.30", features = ["abi3-py310"], optional = true }
 
 [profile.release]
 opt-level = 3
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "s"
+panic = "abort"

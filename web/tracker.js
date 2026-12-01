@@ -1,230 +1,119 @@
 /**
- * ByteTrack for the browser playground: a direct port of `ByteTracker` in
- * `src/trackflow/tracker.py` (Kalman filter, Hungarian matching, two-stage association,
- * track confirmation, spawn suppression, duplicate removal).
+ * Trackflow Rust-WASM tracker & offline post-processing bridge.
  *
- * Keep the two in sync: `tests/test_web_parity.py` replays the same recorded detections
- * through both implementations and requires identical IDs and boxes.
+ * Loads `trackflow_core.wasm` — compiled directly from `rust/src/{byte_core,nl_core,postproc_core}.rs`,
+ * the exact same Rust core that backs `trackflow._native` in Python. Works in both browsers
+ * (`fetch` / `WebAssembly.instantiateStreaming`) and Node.js (`fs.readFileSync`) with zero bundler.
  *
- * Detections: { box: {xmin, ymin, xmax, ymax}, score, label, classId }
+ * Detections: { box: { xmin, ymin, xmax, ymax }, score, label, classId }
  */
 
-const STD_POS = 1 / 20;
-const STD_VEL = 1 / 160;
-
-function boxIoU(a, b) {
-  const iw = Math.max(0, Math.min(a.xmax, b.xmax) - Math.max(a.xmin, b.xmin));
-  const ih = Math.max(0, Math.min(a.ymax, b.ymax) - Math.max(a.ymin, b.ymin));
-  const inter = iw * ih;
-  const areaA = Math.max(0, a.xmax - a.xmin) * Math.max(0, a.ymax - a.ymin);
-  const areaB = Math.max(0, b.xmax - b.xmin) * Math.max(0, b.ymax - b.ymin);
-  return inter / Math.max(areaA + areaB - inter, 1e-6);
-}
-
-/** Fraction of box `a` covered by box `b`. */
-function boxIoA(a, b) {
-  const iw = Math.max(0, Math.min(a.xmax, b.xmax) - Math.max(a.xmin, b.xmin));
-  const ih = Math.max(0, Math.min(a.ymax, b.ymax) - Math.max(a.ymin, b.ymin));
-  const areaA = Math.max(Math.max(0, a.xmax - a.xmin) * Math.max(0, a.ymax - a.ymin), 1e-6);
-  return (iw * ih) / areaA;
-}
-
-function xyxyToXyah(b) {
-  const w = Math.max(1, b.xmax - b.xmin);
-  const h = Math.max(1, b.ymax - b.ymin);
-  return [b.xmin + 0.5 * w, b.ymin + 0.5 * h, w / h, h];
-}
-
-function xyahToXyxy(m) {
-  const a = Math.max(0.05, m[2]);
-  const h = Math.max(1, m[3]);
-  const w = a * h;
-  return { xmin: m[0] - 0.5 * w, ymin: m[1] - 0.5 * h, xmax: m[0] + 0.5 * w, ymax: m[1] + 0.5 * h };
-}
+let wasmPromise = null;
+let wasmExports = null;
 
 /**
- * Minimum-cost assignment for a rectangular cost matrix (Hungarian / Kuhn-Munkres with
- * potentials). Returns [row, col] pairs covering min(n, m) rows, like scipy's
- * `linear_sum_assignment`.
+ * Load and instantiate `trackflow_core.wasm` once (browser or Node.js).
+ * @param {string|URL|BufferSource} [source]
  */
-export function linearSumAssignment(cost) {
-  const n0 = cost.length;
-  const m0 = n0 ? cost[0].length : 0;
-  if (!n0 || !m0) return [];
-  const transpose = n0 > m0;
-  const n = transpose ? m0 : n0;
-  const m = transpose ? n0 : m0;
-  const at = transpose ? (i, j) => cost[j][i] : (i, j) => cost[i][j];
-
-  const u = new Float64Array(n + 1);
-  const v = new Float64Array(m + 1);
-  const p = new Int32Array(m + 1); // p[j] = row assigned to column j (1-based)
-  const way = new Int32Array(m + 1);
-  for (let i = 1; i <= n; i++) {
-    p[0] = i;
-    let j0 = 0;
-    const minv = new Float64Array(m + 1).fill(Infinity);
-    const used = new Uint8Array(m + 1);
-    do {
-      used[j0] = 1;
-      const i0 = p[j0];
-      let delta = Infinity;
-      let j1 = 0;
-      for (let j = 1; j <= m; j++) {
-        if (used[j]) continue;
-        const cur = at(i0 - 1, j - 1) - u[i0] - v[j];
-        if (cur < minv[j]) { minv[j] = cur; way[j] = j0; }
-        if (minv[j] < delta) { delta = minv[j]; j1 = j; }
+export async function initWasmCore(source) {
+  if (wasmExports) return wasmExports;
+  if (!wasmPromise) {
+    wasmPromise = (async () => {
+      const wasmUrl = source ?? new URL('./trackflow_core.wasm', import.meta.url);
+      let instance;
+      if (wasmUrl instanceof ArrayBuffer || ArrayBuffer.isView(wasmUrl)) {
+        ({ instance } = await WebAssembly.instantiate(wasmUrl, {}));
+      } else if (typeof process !== 'undefined' && process.versions?.node && (wasmUrl instanceof URL ? wasmUrl.protocol === 'file:' : !String(wasmUrl).startsWith('http'))) {
+        const fs = await import('node:fs');
+        const bytes = fs.readFileSync(wasmUrl);
+        ({ instance } = await WebAssembly.instantiate(bytes, {}));
+      } else {
+        const resp = await fetch(wasmUrl);
+        if (!resp.ok) throw new Error(`Failed to load trackflow_core.wasm: HTTP ${resp.status}`);
+        if (typeof WebAssembly.instantiateStreaming === 'function') {
+          try {
+            ({ instance } = await WebAssembly.instantiateStreaming(resp.clone(), {}));
+          } catch {
+            const bytes = await resp.arrayBuffer();
+            ({ instance } = await WebAssembly.instantiate(bytes, {}));
+          }
+        } else {
+          const bytes = await resp.arrayBuffer();
+          ({ instance } = await WebAssembly.instantiate(bytes, {}));
+        }
       }
-      for (let j = 0; j <= m; j++) {
-        if (used[j]) { u[p[j]] += delta; v[j] -= delta; } else { minv[j] -= delta; }
-      }
-      j0 = j1;
-    } while (p[j0] !== 0);
-    do {
-      const j1 = way[j0];
-      p[j0] = p[j1];
-      j0 = j1;
-    } while (j0);
+      wasmExports = instance.exports;
+      return wasmExports;
+    })();
   }
-
-  const pairs = [];
-  for (let j = 1; j <= m; j++) {
-    if (p[j]) pairs.push(transpose ? [j - 1, p[j] - 1] : [p[j] - 1, j - 1]);
-  }
-  pairs.sort((a, b) => a[0] - b[0]);
-  return pairs;
+  return wasmPromise;
 }
 
-function linearAssignment(cost, maxCost, nRows, nCols) {
-  const matches = [];
-  const rowsUsed = new Set();
-  const colsUsed = new Set();
-  if (nRows && nCols) {
-    const transpose = nRows > nCols;
-    const rows = Math.min(nRows, nCols), cols = Math.max(nRows, nCols);
-    const extended = Array.from({ length: rows }, (_, r) =>
-      Array.from({ length: cols + rows }, (_, c) =>
-        c >= cols ? maxCost + Number.EPSILON : (transpose ? cost[c][r] : cost[r][c])));
-    for (const [row, col] of linearSumAssignment(extended)) {
-      if (col >= cols) continue;
-      const [r, c] = transpose ? [col, row] : [row, col];
-      if (cost[r][c] <= maxCost) {
-        matches.push([r, c]);
-        rowsUsed.add(r);
-        colsUsed.add(c);
-      }
-    }
+function requireWasm() {
+  if (!wasmExports) {
+    throw new Error('Trackflow WASM core is not initialized. Call `await initWasmCore()` first.');
   }
-  const unmatchedRows = [];
-  for (let r = 0; r < nRows; r++) if (!rowsUsed.has(r)) unmatchedRows.push(r);
-  const unmatchedCols = [];
-  for (let c = 0; c < nCols; c++) if (!colsUsed.has(c)) unmatchedCols.push(c);
-  return { matches, unmatchedRows, unmatchedCols };
-}
-
-/** Grow a box by `scale` x its width/height on every side (buffered IoU). */
-function expandBox(b, scale) {
-  if (scale <= 0) return b;
-  const w = b.xmax - b.xmin;
-  const h = b.ymax - b.ymin;
-  return { xmin: b.xmin - scale * w, ymin: b.ymin - scale * h, xmax: b.xmax + scale * w, ymax: b.ymax + scale * h };
+  return wasmExports;
 }
 
 /**
  * Buffered-IoU scale for the time between processed frames (same rule as
  * `iou_buffer_for_interval` in tracker.py): 0 up to 0.1 s, 0.3 at 0.3 s, capped at 0.5.
- * Keeps IDs from fragmenting when inference runs at a few FPS (e.g. WASM).
  */
 export function iouBufferForInterval(dtSec) {
   return Math.min(0.5, Math.max(0, 1.5 * (dtSec - 0.1)));
 }
 
-/** 8-state constant-velocity Kalman filter over [cx, cy, a, h, vx, vy, va, vh]. */
-class KalmanBoxFilter {
-  constructor(box) {
-    const meas = xyxyToXyah(box);
-    this.mean = [...meas, 0, 0, 0, 0];
-    const h = Math.max(10, meas[3]);
-    const std = [
-      2 * STD_POS * h, 2 * STD_POS * h, 1e-2, 2 * STD_POS * h,
-      10 * STD_VEL * h, 10 * STD_VEL * h, 1e-5, 10 * STD_VEL * h,
-    ];
-    this.cov = Array.from({ length: 8 }, (_, i) =>
-      Array.from({ length: 8 }, (_, j) => (i === j ? std[i] * std[i] : 0)));
+function packDetectionsIntoWasm(wasm, dets, classLabels) {
+  const n = dets.length;
+  if (n === 0) return { ptr: 0, len: 0 };
+  const len = n * 6;
+  const ptr = wasm.wasm_alloc_f64(len);
+  const view = new Float64Array(wasm.memory.buffer, ptr, len);
+  for (let i = 0; i < n; i++) {
+    const d = dets[i];
+    const cid = Number.isFinite(d.classId) ? d.classId : 0;
+    if (d.label != null) classLabels.set(cid, String(d.label));
+    const b = i * 6;
+    view[b] = d.box.xmin;
+    view[b + 1] = d.box.ymin;
+    view[b + 2] = d.box.xmax;
+    view[b + 3] = d.box.ymax;
+    view[b + 4] = d.score;
+    view[b + 5] = cid;
   }
-
-  predict() {
-    const h = Math.max(10, this.mean[3]);
-    const std = [STD_POS * h, STD_POS * h, 1e-2, STD_POS * h, STD_VEL * h, STD_VEL * h, 1e-5, STD_VEL * h];
-    for (let i = 0; i < 4; i++) this.mean[i] += this.mean[i + 4];
-    if (this.mean[3] < 1) { this.mean[3] = 1; this.mean[7] = 0; }
-    // P = F P F^T + Q with F = [[I, I], [0, I]]
-    const P = this.cov;
-    const FP = P.map((row, i) => (i < 4 ? row.map((v, j) => v + P[i + 4][j]) : row.slice()));
-    this.cov = FP.map(row => row.map((v, j) => (j < 4 ? v + row[j + 4] : v)));
-    for (let i = 0; i < 8; i++) this.cov[i][i] += std[i] * std[i];
-  }
-
-  update(box) {
-    const meas = xyxyToXyah(box);
-    const h = Math.max(10, this.mean[3]);
-    const r = [STD_POS * h, STD_POS * h, 1e-1, STD_POS * h].map(x => x * x);
-    const P = this.cov;
-    // S = H P H^T + R (top-left 4x4 block), HP = first 4 rows of P
-    const S = [0, 1, 2, 3].map(i => [0, 1, 2, 3].map(j => P[i][j] + (i === j ? r[i] : 0)));
-    const HP = [0, 1, 2, 3].map(i => P[i].slice());
-    const Kt = solve4(S, HP); // 4x8, K = Kt^T
-    const innov = [0, 1, 2, 3].map(i => meas[i] - this.mean[i]);
-    for (let i = 0; i < 8; i++) {
-      let s = 0;
-      for (let k = 0; k < 4; k++) s += Kt[k][i] * innov[k];
-      this.mean[i] += s;
-    }
-    // P -= K S K^T
-    const KS = Array.from({ length: 8 }, (_, i) =>
-      [0, 1, 2, 3].map(j => { let s = 0; for (let k = 0; k < 4; k++) s += Kt[k][i] * S[k][j]; return s; }));
-    for (let i = 0; i < 8; i++) {
-      for (let j = 0; j < 8; j++) {
-        let s = 0;
-        for (let k = 0; k < 4; k++) s += KS[i][k] * Kt[k][j];
-        P[i][j] -= s;
-      }
-    }
-  }
-
-  get box() {
-    return xyahToXyxy(this.mean);
-  }
+  return { ptr, len };
 }
 
-/** Solve A X = B for X with A 4x4 and B 4xN (Gaussian elimination, partial pivoting). */
-function solve4(A, B) {
-  const a = A.map(row => row.slice());
-  const b = B.map(row => row.slice());
-  const n = 4;
-  for (let col = 0; col < n; col++) {
-    let piv = col;
-    for (let r = col + 1; r < n; r++) if (Math.abs(a[r][col]) > Math.abs(a[piv][col])) piv = r;
-    [a[col], a[piv]] = [a[piv], a[col]];
-    [b[col], b[piv]] = [b[piv], b[col]];
-    for (let r = col + 1; r < n; r++) {
-      const f = a[r][col] / a[col][col];
-      for (let c = col; c < n; c++) a[r][c] -= f * a[col][c];
-      for (let c = 0; c < b[r].length; c++) b[r][c] -= f * b[col][c];
-    }
+function unpackTracksFromWasm(wasm, outPtr, count, classLabels) {
+  if (!count || !outPtr) return [];
+  const view = new Float64Array(wasm.memory.buffer, outPtr, count * 10);
+  const tracks = new Array(count);
+  for (let i = 0; i < count; i++) {
+    const b = i * 10;
+    const classId = Math.round(view[b + 6]);
+    const flags = Math.round(view[b + 9]);
+    tracks[i] = {
+      id: Math.round(view[b]),
+      box: {
+        xmin: view[b + 1],
+        ymin: view[b + 2],
+        xmax: view[b + 3],
+        ymax: view[b + 4],
+      },
+      score: view[b + 5],
+      classId,
+      label: classLabels.get(classId) ?? (classId === 0 ? 'person' : String(classId)),
+      age: Math.round(view[b + 7]),
+      hits: Math.round(view[b + 8]),
+      recovered: Boolean(flags & 1),
+      coasting: Boolean(flags & 2),
+    };
   }
-  const x = b.map(row => row.map(() => 0));
-  for (let r = n - 1; r >= 0; r--) {
-    for (let c = 0; c < b[r].length; c++) {
-      let s = b[r][c];
-      for (let k = r + 1; k < n; k++) s -= a[r][k] * x[k][c];
-      x[r][c] = s / a[r][r];
-    }
-  }
-  return x;
+  return tracks;
 }
 
+/** Rust-WASM ByteTracker (identical math & IDs to Python `trackflow.ByteTracker`). */
 export class ByteTracker {
   constructor({
     highThresh = 0.5,
@@ -238,178 +127,358 @@ export class ByteTracker {
     duplicateIou = 0.85,
     iouBuffer = 0,
   } = {}) {
-    Object.assign(this, {
-      highThresh, lowThresh, newTrackThresh, matchThresh, secondMatchThresh,
-      unconfirmedMatchThresh, trackBuffer, spawnOverlapThresh, duplicateIou, iouBuffer,
-    });
-    this.reset();
+    const wasm = requireWasm();
+    this._wasm = wasm;
+    this._highThresh = highThresh;
+    this._lowThresh = lowThresh;
+    this._newTrackThresh = newTrackThresh;
+    this._iouBuffer = iouBuffer;
+    this._classLabels = new Map([[0, 'person']]);
+    this._ptr = wasm.byte_new(
+      highThresh,
+      lowThresh,
+      newTrackThresh,
+      matchThresh,
+      secondMatchThresh,
+      unconfirmedMatchThresh,
+      trackBuffer,
+      spawnOverlapThresh,
+      duplicateIou,
+      iouBuffer,
+    );
+  }
+
+  get highThresh() { return this._highThresh; }
+  set highThresh(v) { this._highThresh = v; this._syncThresholds(); }
+  get lowThresh() { return this._lowThresh; }
+  set lowThresh(v) { this._lowThresh = v; this._syncThresholds(); }
+  get newTrackThresh() { return this._newTrackThresh; }
+  set newTrackThresh(v) { this._newTrackThresh = v; this._syncThresholds(); }
+  get iouBuffer() { return this._iouBuffer; }
+  set iouBuffer(v) {
+    this._iouBuffer = v;
+    if (this._ptr) this._wasm.byte_set_iou_buffer(this._ptr, v);
+  }
+
+  _syncThresholds() {
+    if (this._ptr) {
+      this._wasm.byte_set_thresholds(this._ptr, this._highThresh, this._lowThresh, this._newTrackThresh);
+    }
   }
 
   reset() {
-    this.nextId = 1;
-    this.nextUid = 1;
-    this.frameId = 0;
-    this.tracks = [];
+    if (this._ptr) this._wasm.byte_reset(this._ptr);
   }
 
-  /** Number of public IDs handed out so far. */
+  dispose() {
+    if (this._ptr) {
+      this._wasm.byte_free(this._ptr);
+      this._ptr = 0;
+    }
+  }
+
   get uniqueCount() {
-    return this.nextId - 1;
+    return this._ptr ? this._wasm.byte_unique_count(this._ptr) : 0;
   }
 
-  _applyDetection(tr, det, updateLabel) {
-    tr.kf.update(det.box);
-    tr.score = det.score;
-    if (updateLabel) { tr.label = det.label; tr.classId = det.classId; }
-    tr.hits += 1;
-    tr.tsu = 0;
-  }
-
-  _cost(tracks, dets, buffer = this.iouBuffer) {
-    const boxes = dets.map(d => expandBox(d.box, buffer));
-    return tracks.map(t => {
-      const box = expandBox(t.kf.box, buffer);
-      return boxes.map((b, i) => t.classId === dets[i].classId ? 1 - boxIoU(box, b) : Infinity);
-    });
-  }
-
-  _activate(tr) {
-    tr.isActivated = true;
-    tr.id = this.nextId++;
-  }
-
-  /** Advance one frame; returns the confirmed tracks observed in this frame. */
   update(detections) {
-    this.frameId += 1;
-
-    for (const t of this.tracks) {
-      t.recoveredNow = false;
-      if (t.state !== 'tracked') t.kf.mean[7] = 0;
-      t.kf.predict();
-      t.age += 1;
-      t.tsu += 1;
+    const { ptr, len } = packDetectionsIntoWasm(this._wasm, detections, this._classLabels);
+    try {
+      const n = this._wasm.byte_update(this._ptr, ptr, detections.length);
+      const outPtr = this._wasm.byte_out_ptr(this._ptr);
+      return unpackTracksFromWasm(this._wasm, outPtr, n, this._classLabels);
+    } finally {
+      if (ptr) this._wasm.wasm_free_f64(ptr, len);
     }
-
-    const high = detections.filter(d => d.score >= this.highThresh);
-    const low = detections.filter(d => d.score >= this.lowThresh && d.score < this.highThresh);
-    const confirmed = this.tracks.filter(t => t.isActivated && t.state === 'tracked');
-    const lost = this.tracks.filter(t => t.state === 'lost');
-    const unconfirmed = this.tracks.filter(t => !t.isActivated);
-    const pool = [...confirmed, ...lost];
-    const updated = new Set();
-
-    // 1. confirmed + lost tracks <-> high-score detections (buffered IoU when iouBuffer > 0)
-    const s1 = linearAssignment(this._cost(pool, high), this.matchThresh, pool.length, high.length);
-    for (const [ti, di] of s1.matches) {
-      const tr = pool[ti];
-      if (tr.state === 'lost') tr.recoveredNow = true;
-      tr.state = 'tracked';
-      this._applyDetection(tr, high[di], true);
-      updated.add(tr.uid);
-    }
-
-    // 2. remaining tracked tracks <-> low-score detections
-    const remTracked = s1.unmatchedRows.map(i => pool[i]).filter(t => t.state === 'tracked');
-    if (remTracked.length && low.length) {
-      const s2 = linearAssignment(
-        this._cost(remTracked, low, 0),
-        this.secondMatchThresh, remTracked.length, low.length);
-      for (const [ti, di] of s2.matches) {
-        this._applyDetection(remTracked[ti], low[di], false);
-        updated.add(remTracked[ti].uid);
-      }
-    }
-
-    // 3. unconfirmed tracks <-> leftover high-score detections
-    const remHigh = s1.unmatchedCols.map(i => high[i]);
-    const s3 = linearAssignment(
-      this._cost(unconfirmed, remHigh), this.unconfirmedMatchThresh, unconfirmed.length, remHigh.length);
-    for (const [ti, di] of s3.matches) {
-      this._applyDetection(unconfirmed[ti], remHigh[di], true);
-      updated.add(unconfirmed[ti].uid);
-      this._activate(unconfirmed[ti]);
-    }
-
-    // 4. lost transitions, expiry, removal of unmatched unconfirmed tracks
-    const surviving = [];
-    for (const tr of this.tracks) {
-      if (updated.has(tr.uid)) { surviving.push(tr); continue; }
-      if (!tr.isActivated) continue;
-      if (tr.state === 'tracked') tr.state = 'lost';
-      if (tr.tsu <= this.trackBuffer) surviving.push(tr);
-    }
-    this.tracks = surviving;
-
-    // 5. spawn unconfirmed tracks from leftover high-score detections
-    const occupied = this.tracks.filter(t => updated.has(t.uid));
-    const leftovers = s3.unmatchedCols.map(i => remHigh[i]).sort((a, b) => b.score - a.score);
-    for (const det of leftovers) {
-      if (det.score < this.newTrackThresh) continue;
-      if (occupied.some(t => t.classId === det.classId && boxIoA(det.box, t.kf.box) >= this.spawnOverlapThresh)) continue;
-      const tr = {
-        uid: this.nextUid++,
-        id: 0,
-        kf: new KalmanBoxFilter(det.box),
-        score: det.score,
-        label: det.label,
-        classId: det.classId,
-        startFrame: this.frameId,
-        isActivated: false,
-        age: 1,
-        hits: 1,
-        tsu: 0,
-        state: 'tracked',
-        recoveredNow: false,
-      };
-      this.tracks.push(tr);
-      updated.add(tr.uid);
-      occupied.push(tr);
-      if (this.frameId === 1) this._activate(tr);
-    }
-
-    // 6. tracked/lost duplicates: the longer-lived track wins
-    this._removeDuplicates();
-
-    return this.tracks
-      .filter(t => t.isActivated && updated.has(t.uid))
-      .map(t => this._output(t, false))
-      .sort((a, b) => a.id - b.id);
   }
 
-  _removeDuplicates() {
-    const tracked = this.tracks.filter(t => t.state === 'tracked');
-    const lost = this.tracks.filter(t => t.state === 'lost');
-    if (!tracked.length || !lost.length) return;
-    const drop = new Set();
-    for (const a of tracked) {
-      for (const b of lost) {
-        if (a.classId === b.classId && boxIoU(a.kf.box, b.kf.box) > this.duplicateIou) {
-          drop.add(this.frameId - a.startFrame > this.frameId - b.startFrame ? b.uid : a.uid);
-        }
-      }
-    }
-    if (drop.size) this.tracks = this.tracks.filter(t => !drop.has(t.uid));
-  }
-
-  /** Confirmed tracks missed for <= maxFrames frames, at their predicted position (display only). */
   coastingTracks(maxFrames = 3) {
-    return this.tracks
-      .filter(t => t.isActivated && t.state === 'lost' && t.tsu <= maxFrames)
-      .map(t => this._output(t, true))
-      .sort((a, b) => a.id - b.id);
+    const n = this._wasm.byte_coasting(this._ptr, maxFrames);
+    const outPtr = this._wasm.byte_out_ptr(this._ptr);
+    return unpackTracksFromWasm(this._wasm, outPtr, n, this._classLabels);
+  }
+}
+
+/** Rust-WASM NonLinearTracker (`nltrack`, identical math & IDs to Python `trackflow.NonLinearTracker`). */
+export class NonLinearTracker {
+  constructor({
+    highThresh = 0.5,
+    lowThresh = 0.15,
+    newTrackThresh = 0.55,
+    trackBuffer = 60,
+    iouBuffer = 0,
+  } = {}) {
+    const wasm = requireWasm();
+    this._wasm = wasm;
+    this._highThresh = highThresh;
+    this._lowThresh = lowThresh;
+    this._newTrackThresh = newTrackThresh;
+    this._iouBuffer = iouBuffer;
+    this._classLabels = new Map([[0, 'person']]);
+    this._ptr = wasm.nl_new(highThresh, lowThresh, newTrackThresh, trackBuffer, iouBuffer);
   }
 
-  _output(t, coasting) {
+  get highThresh() { return this._highThresh; }
+  set highThresh(v) { this._highThresh = v; this._syncThresholds(); }
+  get lowThresh() { return this._lowThresh; }
+  set lowThresh(v) { this._lowThresh = v; this._syncThresholds(); }
+  get newTrackThresh() { return this._newTrackThresh; }
+  set newTrackThresh(v) { this._newTrackThresh = v; this._syncThresholds(); }
+  get iouBuffer() { return this._iouBuffer; }
+  set iouBuffer(v) {
+    this._iouBuffer = v;
+    if (this._ptr) this._wasm.nl_set_iou_buffer(this._ptr, v);
+  }
+
+  _syncThresholds() {
+    if (this._ptr) {
+      this._wasm.nl_set_thresholds(this._ptr, this._highThresh, this._lowThresh, this._newTrackThresh);
+    }
+  }
+
+  reset() {
+    if (this._ptr) this._wasm.nl_reset(this._ptr);
+  }
+
+  dispose() {
+    if (this._ptr) {
+      this._wasm.nl_free(this._ptr);
+      this._ptr = 0;
+    }
+  }
+
+  get uniqueCount() {
+    return this._ptr ? this._wasm.nl_unique_count(this._ptr) : 0;
+  }
+
+  update(detections) {
+    const { ptr, len } = packDetectionsIntoWasm(this._wasm, detections, this._classLabels);
+    try {
+      const n = this._wasm.nl_update(this._ptr, ptr, detections.length);
+      const outPtr = this._wasm.nl_out_ptr(this._ptr);
+      return unpackTracksFromWasm(this._wasm, outPtr, n, this._classLabels);
+    } finally {
+      if (ptr) this._wasm.wasm_free_f64(ptr, len);
+    }
+  }
+
+  coastingTracks(maxFrames = 3) {
+    const n = this._wasm.nl_coasting(this._ptr, maxFrames);
+    const outPtr = this._wasm.nl_out_ptr(this._ptr);
+    return unpackTracksFromWasm(this._wasm, outPtr, n, this._classLabels);
+  }
+}
+
+/**
+ * Run Trackflow's Rust-WASM offline post-processing pass (suspect-transition splitting,
+ * global tracklet stitching, gated short-gap interpolation, and adaptive Gaussian smoothing).
+ *
+ * Mirrors `trackflow.postprocess.postprocess_tracks_array` / `postprocess_records` (kinematic mode).
+ */
+export function postprocessTracksArray(
+  rows,
+  {
+    classIds = null,
+    fps = 30.0,
+    frameWidth = 0,
+    frameHeight = 0,
+    frameStride = 1,
+  } = {},
+) {
+  const wasm = requireWasm();
+  const n = rows.length;
+  if (n === 0) {
     return {
-      id: t.id,
-      box: t.kf.box,
-      score: t.score,
-      label: t.label,
-      classId: t.classId,
-      age: t.age,
-      hits: t.hits,
-      recovered: t.recoveredNow && !coasting,
-      coasting,
+      rows: [],
+      sourceRowIndices: [],
+      uniqueTracksBefore: 0,
+      uniqueTracksAfter: 0,
+      interpolatedRows: 0,
+      merges: 0,
+      splits: 0,
     };
   }
+  const rowsLen = n * 7;
+  const rowsPtr = wasm.wasm_alloc_f64(rowsLen);
+  const cidPtr = classIds ? wasm.wasm_alloc_i32(n) : 0;
+  let handle = 0;
+  try {
+    const rView = new Float64Array(wasm.memory.buffer, rowsPtr, rowsLen);
+    for (let i = 0; i < n; i++) {
+      const r = rows[i];
+      const b = i * 7;
+      rView[b] = r[0];
+      rView[b + 1] = r[1];
+      rView[b + 2] = r[2];
+      rView[b + 3] = r[3];
+      rView[b + 4] = r[4];
+      rView[b + 5] = r[5];
+      rView[b + 6] = r[6];
+    }
+    if (classIds && cidPtr) {
+      const cView = new Int32Array(wasm.memory.buffer, cidPtr, n);
+      for (let i = 0; i < n; i++) cView[i] = classIds[i];
+    }
+
+    handle = wasm.postprocess_run(
+      rowsPtr,
+      cidPtr,
+      n,
+      fps,
+      frameWidth || 0,
+      frameHeight || 0,
+      frameStride || 1,
+    );
+    const statsPtr = wasm.postprocess_stats_ptr(handle);
+    const stats = new Int32Array(wasm.memory.buffer, statsPtr, 6);
+    const outLen = stats[0];
+    const uniqueTracksBefore = stats[1];
+    const uniqueTracksAfter = stats[2];
+    const interpolatedRows = stats[3];
+    const merges = stats[4];
+    const splits = stats[5];
+
+    const outRows = new Array(outLen);
+    const sourceRowIndices = new Array(outLen);
+    if (outLen > 0) {
+      const outPtr = wasm.postprocess_rows_ptr(handle);
+      const oView = new Float64Array(wasm.memory.buffer, outPtr, outLen * 8);
+      for (let i = 0; i < outLen; i++) {
+        const b = i * 8;
+        outRows[i] = [
+          oView[b],
+          oView[b + 1],
+          oView[b + 2],
+          oView[b + 3],
+          oView[b + 4],
+          oView[b + 5],
+          oView[b + 6],
+        ];
+        sourceRowIndices[i] = Math.round(oView[b + 7]);
+      }
+    }
+    return {
+      rows: outRows,
+      sourceRowIndices,
+      uniqueTracksBefore,
+      uniqueTracksAfter,
+      interpolatedRows,
+      merges,
+      splits,
+    };
+  } finally {
+    if (handle) wasm.postprocess_free(handle);
+    if (rowsPtr) wasm.wasm_free_f64(rowsPtr, rowsLen);
+    if (cidPtr) wasm.wasm_free_i32(cidPtr, n);
+  }
+}
+
+/**
+ * Post-process a list of studio track observation records (matching Trackflow's schema).
+ */
+export function postprocessRecords(
+  records,
+  { fps = 30.0, frameWidth = 0, frameHeight = 0, frameStride = 1 } = {},
+) {
+  const t0 = performance.now();
+  if (!records || records.length === 0) {
+    return {
+      records: [],
+      uniqueTracksBefore: 0,
+      uniqueTracksAfter: 0,
+      interpolatedRows: 0,
+      merges: 0,
+      splits: 0,
+      elapsedMs: 0,
+    };
+  }
+
+  const rows = records.map(r => [r.frame_idx, r.track_id, r.x1, r.y1, r.x2, r.y2, r.confidence]);
+  const classIds = records.map(r => r.class_id ?? 0);
+  const classNameById = new Map();
+  for (const r of records) {
+    const cid = r.class_id ?? 0;
+    if (!classNameById.has(cid)) classNameById.set(cid, String(r.class_name ?? 'object'));
+  }
+
+  const core = postprocessTracksArray(rows, { classIds, fps, frameWidth, frameHeight, frameStride });
+
+  const tidClass = new Map();
+  for (let i = 0; i < core.rows.length; i++) {
+    const tid = Math.round(core.rows[i][1]);
+    const si = core.sourceRowIndices[i];
+    if (si >= 0 && !tidClass.has(tid)) {
+      const orig = records[si];
+      tidClass.set(tid, [orig.class_id ?? 0, String(orig.class_name ?? 'object')]);
+    }
+  }
+
+  const fpsSafe = Math.max(Number(fps) || 30.0, 1e-6);
+  const stride = Math.max(1, Math.round(frameStride));
+  const firstFrameByTid = new Map();
+  const hitsByTid = new Map();
+  const defaultCls = [0, classNameById.get(0) ?? 'object'];
+  const outRecords = new Array(core.rows.length);
+
+  for (let i = 0; i < core.rows.length; i++) {
+    const [fRaw, tidRaw, x1, y1, x2, y2, conf] = core.rows[i];
+    const fIdx = Math.round(fRaw);
+    const tid = Math.round(tidRaw);
+    const si = core.sourceRowIndices[i];
+
+    let firstF = firstFrameByTid.get(tid);
+    if (firstF === undefined) {
+      firstF = fIdx;
+      firstFrameByTid.set(tid, firstF);
+    }
+    const age = Math.max(1, Math.floor((fIdx - firstF) / stride) + 1);
+
+    let cid, cname, ts, recovered, hits;
+    if (si >= 0) {
+      hits = (hitsByTid.get(tid) ?? 0) + 1;
+      hitsByTid.set(tid, hits);
+      const orig = records[si];
+      cid = orig.class_id ?? 0;
+      cname = String(orig.class_name ?? 'object');
+      ts = Number(Number(orig.timestamp_s).toFixed(4));
+      recovered = Boolean(orig.recovered);
+    } else {
+      hits = hitsByTid.get(tid) ?? 1;
+      hitsByTid.set(tid, hits);
+      [cid, cname] = tidClass.get(tid) ?? defaultCls;
+      ts = Number((fIdx / fpsSafe).toFixed(4));
+      recovered = false;
+    }
+
+    const w = Math.max(0, x2 - x1);
+    const h = Math.max(0, y2 - y1);
+    outRecords[i] = {
+      frame_idx: fIdx,
+      timestamp_s: ts,
+      track_id: tid,
+      class_id: cid,
+      class_name: cname,
+      confidence: Number(conf.toFixed(4)),
+      x1: Number(x1.toFixed(2)),
+      y1: Number(y1.toFixed(2)),
+      x2: Number(x2.toFixed(2)),
+      y2: Number(y2.toFixed(2)),
+      width: Number(w.toFixed(2)),
+      height: Number(h.toFixed(2)),
+      age,
+      hits,
+      recovered,
+      interpolated: si < 0,
+    };
+  }
+
+  return {
+    records: outRecords,
+    uniqueTracksBefore: core.uniqueTracksBefore,
+    uniqueTracksAfter: core.uniqueTracksAfter,
+    interpolatedRows: core.interpolatedRows,
+    merges: core.merges,
+    splits: core.splits,
+    elapsedMs: performance.now() - t0,
+  };
 }
