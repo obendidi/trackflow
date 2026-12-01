@@ -383,6 +383,11 @@ def test_mcp_fastmcp_server_registers_all_6_tools_and_cli_help(tmp_path: Path) -
         "search_tracks",
         "export_clip",
     }
-    res = CliRunner().invoke(app, ["mcp", "--help"])
+    import re
+
+    res = CliRunner().invoke(
+        app, ["mcp", "--help"], env={"NO_COLOR": "1", "FORCE_COLOR": "0", "TERM": "dumb"}
+    )
     assert res.exit_code == 0
-    assert "--allow-raw-clips" in res.output
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", res.output)
+    assert "--allow-raw-clips" in plain

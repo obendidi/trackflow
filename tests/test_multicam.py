@@ -197,10 +197,15 @@ def test_multicam_pipeline_end_to_end_deduplicates_dwell_and_line_counts(tmp_pat
 
 
 def test_cli_multi_help_and_validation() -> None:
+    import re
+
     runner = CliRunner()
-    res = runner.invoke(app, ["multi", "--help"])
+    res = runner.invoke(
+        app, ["multi", "--help"], env={"NO_COLOR": "1", "FORCE_COLOR": "0", "TERM": "dumb"}
+    )
     assert res.exit_code == 0
-    assert "--camera" in res.output
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", res.output)
+    assert "--camera" in plain
     bad = runner.invoke(app, ["multi"])
     assert bad.exit_code != 0
 
