@@ -16,11 +16,11 @@ All built-in detectors except `dfine-s-person` and `dfine-s-crowd` output the 80
 | `dfine-m` | D-FINE Medium (640×640) | 78.6 MB | ONNX | Apache-2.0 | `46.5` MOT17 HOTA with ByteTrack |
 | `dfine-s-person` | D-FINE Small, person only (640×960) | 43.2 MB | ONNX | Apache-2.0 | Crowds and occlusion; `48.3` MOT17 and `35.7` MOT20 HOTA with ByteTrack. Trained on Open Images and COCO only (no CrowdHuman) |
 | `dfine-s-crowd` | D-FINE Small, person only (640×960) | 43.2 MB | ONNX | Apache-2.0 | Dense crowds; `42.2` MOT20 HOTA with ByteTrack, but `27.0` on SportsMOT because it also detects spectators. Also trained on Open Images crowd photos labelled by `dfine-s-person` (no CrowdHuman) |
-| `rfdetr-nano` | RF-DETR Nano (384×384) | 108.1 MB | ONNX | Apache-2.0 | Fast on Apple Silicon and WebGPU; stays FP32 on TensorRT |
-| `rfdetr-small` | RF-DETR Small (512×512) | 114.7 MB | ONNX | Apache-2.0 | Stays FP32 on TensorRT |
-| `rfdetr-base` | RF-DETR Base (560×560) | 107.8 MB | ONNX | Apache-2.0 | Uses CoreML `NeuralNetwork` format on macOS; stays FP32 on TensorRT |
-| `rfdetr-medium` | RF-DETR Medium (576×576) | 121.0 MB | ONNX | Apache-2.0 | Stays FP32 on TensorRT |
-| `rfdetr-large` | RF-DETR Large (704×704) | 135.8 MB | Transformers | Apache-2.0 | Official Roboflow checkpoint; requires `trackflow-python[transformers]` |
+| `rfdetr-nano` | RF-DETR Nano (384×384) | 108.1 MB | ONNX | Apache-2.0 + Objects365 pretraining | Fast on Apple Silicon and WebGPU; stays FP32 on TensorRT |
+| `rfdetr-small` | RF-DETR Small (512×512) | 114.7 MB | ONNX | Apache-2.0 + Objects365 pretraining | Stays FP32 on TensorRT |
+| `rfdetr-base` | RF-DETR Base (560×560) | 107.8 MB | ONNX | Apache-2.0 + Objects365 pretraining | Uses CoreML `NeuralNetwork` format on macOS; stays FP32 on TensorRT |
+| `rfdetr-medium` | RF-DETR Medium (576×576) | 121.0 MB | ONNX | Apache-2.0 + Objects365 pretraining | Stays FP32 on TensorRT |
+| `rfdetr-large` | RF-DETR Large (704×704) | 135.8 MB | Transformers | Apache-2.0 + Objects365 pretraining | Official Roboflow checkpoint; requires `trackflow-python[transformers]` |
 | `yolo26n` | YOLO26 Nano (640×640) | 9.9 MB | ONNX | **AGPL-3.0 / Enterprise** | Commercial use requires an Ultralytics license |
 | `yolo26s` | YOLO26 Small (640×640) | 38.2 MB | ONNX | **AGPL-3.0 / Enterprise** | Commercial use requires an Ultralytics license |
 | `yolo26m` | YOLO26 Medium (640×640) | 81.9 MB | ONNX | **AGPL-3.0 / Enterprise** | Commercial use requires an Ultralytics license |
@@ -28,6 +28,8 @@ All built-in detectors except `dfine-s-person` and `dfine-s-crowd` output the 80
 | `yolo26x` | YOLO26 XLarge (640×640) | 223.2 MB | ONNX | **AGPL-3.0 / Enterprise** | Commercial use requires an Ultralytics license |
 | `deimv2-atto` | DEIMv2 Atto (320×320) | 2.2 MB | ONNX | **Non-commercial** | Tiny FP32-only edge model |
 | `deimv2-s` | DEIMv2 Small / DINOv3 (640×640) | 40.7 MB | ONNX | **Non-commercial + DINOv3** | FP32-only |
+
+The `rfdetr-*` weights are Apache-2.0, but Roboflow pretrained them on [Objects365](https://www.objects365.org/download.html) before fine-tuning on COCO ([roboflow/rf-detr#486](https://github.com/roboflow/rf-detr/issues/486)). Objects365's terms say the dataset is for academic use only, so check those terms before using these presets commercially. `rtdetr-v2-r18` and the `dfine-*` presets were trained without Objects365.
 
 ### Weight precision (`--precision`)
 
