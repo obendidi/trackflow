@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from itertools import combinations
 from pathlib import Path
@@ -41,45 +42,102 @@ class FloorplanHomography:
     width_m: float = 10.0
     height_m: float = 10.0
     zones: list[DwellZone] = field(default_factory=list)
+    max_trajectory_points: int | None = None
+    max_trajectories: int | None = None
+    floor_error_m: float = 0.35
+    valid_bounds: tuple[float, float, float, float] | None = None
+    _matrix_override: np.ndarray | None = field(default=None, repr=False)
     _matrix: np.ndarray = field(init=False, repr=False)
     _heatmap: np.ndarray = field(init=False, repr=False)
-    _trajectories: dict[int, list[tuple[float, float]]] = field(default_factory=dict, repr=False)
+    _trajectories: OrderedDict[int, deque[tuple[float, float]]] = field(
+        default_factory=OrderedDict, repr=False
+    )
     zone_dwell_totals_s: dict[str, float] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        if len(self.image_points) != 4 or len(self.world_points) != 4:
-            raise ValueError(
-                "FloorplanHomography requires exactly 4 image_points and 4 world_points."
-            )
-        src = np.array(self.image_points, dtype=np.float32)
-        dst = np.array(self.world_points, dtype=np.float32)
         if not all(np.isfinite(v) and v > 0 for v in (self.width_m, self.height_m)):
             raise ValueError("Floorplan width and height must be positive and finite.")
-        for points in (src, dst):
-            if points.shape != (4, 2) or not np.isfinite(points).all():
-                raise ValueError("Calibration points must be finite x, y pairs.")
-            if any(
-                cv2.contourArea(points[list(triple)]) == 0 for triple in combinations(range(4), 3)
-            ):
+        if not np.isfinite(self.floor_error_m) or self.floor_error_m < 0:
+            raise ValueError("floor_error_m must be finite and nonnegative.")
+        if self._matrix_override is not None:
+            mat = np.asarray(self._matrix_override, dtype=np.float64)
+            if mat.shape != (3, 3) or not np.isfinite(mat).all() or abs(float(np.linalg.det(mat))) < 1e-12:
+                raise ValueError("Homography matrix must be a finite invertible 3x3 array.")
+            self._matrix = mat
+        else:
+            if len(self.image_points) != 4 or len(self.world_points) != 4:
                 raise ValueError(
-                    "Calibration needs four distinct points with no three on the same line."
+                    "FloorplanHomography requires exactly 4 image_points and 4 world_points."
                 )
-        self._matrix = cv2.getPerspectiveTransform(src, dst)
+            src = np.array(self.image_points, dtype=np.float32)
+            dst = np.array(self.world_points, dtype=np.float32)
+            for points in (src, dst):
+                if points.shape != (4, 2) or not np.isfinite(points).all():
+                    raise ValueError("Calibration points must be finite x, y pairs.")
+                if any(
+                    cv2.contourArea(points[list(triple)]) == 0 for triple in combinations(range(4), 3)
+                ):
+                    raise ValueError(
+                        "Calibration needs four distinct points with no three on the same line."
+                    )
+            self._matrix = cv2.getPerspectiveTransform(src, dst)
         self._heatmap = np.zeros((100, 100), dtype=np.float32)
         for z in self.zones:
             self.zone_dwell_totals_s.setdefault(z.name, 0.0)
 
-    def fresh(self) -> FloorplanHomography:
+    @classmethod
+    def from_matrix(
+        cls,
+        matrix: np.ndarray | list[list[float]],
+        *,
+        width_m: float = 10.0,
+        height_m: float = 10.0,
+        zones: list[DwellZone] | None = None,
+        floor_error_m: float = 0.35,
+        valid_bounds: tuple[float, float, float, float] | None = None,
+    ) -> FloorplanHomography:
+        """Build a :class:`FloorplanHomography` directly from a calibrated 3x3 matrix."""
+        mat = np.asarray(matrix, dtype=np.float64)
+        return cls(
+            image_points=[],
+            world_points=[],
+            width_m=float(width_m),
+            height_m=float(height_m),
+            zones=list(zones or []),
+            floor_error_m=float(floor_error_m),
+            valid_bounds=valid_bounds,
+            _matrix_override=mat,
+        )
+
+    def fresh(
+        self,
+        *,
+        max_trajectory_points: int | None = None,
+        max_trajectories: int | None = None,
+    ) -> FloorplanHomography:
         """Reuse this calibration for an independent stream with empty trajectories and dwell totals."""
         return FloorplanHomography(
-            self.image_points, self.world_points, self.width_m, self.height_m, self.zones
+            self.image_points,
+            self.world_points,
+            self.width_m,
+            self.height_m,
+            self.zones,
+            max_trajectory_points=(
+                self.max_trajectory_points
+                if max_trajectory_points is None
+                else max_trajectory_points
+            ),
+            max_trajectories=(
+                self.max_trajectories if max_trajectories is None else max_trajectories
+            ),
+            floor_error_m=self.floor_error_m,
+            valid_bounds=self.valid_bounds,
+            _matrix_override=self._matrix.copy() if self._matrix_override is not None else None,
         )
 
     @classmethod
     def from_json(cls, path: str | Path) -> FloorplanHomography:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
-        img_pts = [(float(p[0]), float(p[1])) for p in data["image_points"]]
-        wld_pts = [(float(p[0]), float(p[1])) for p in data["world_points"]]
         zones = [
             DwellZone(
                 name=str(z["name"]),
@@ -88,6 +146,24 @@ class FloorplanHomography:
             )
             for z in data.get("zones", [])
         ]
+        floor_error_m = float(data.get("floor_error_m", 0.35))
+        vb_raw = data.get("valid_bounds")
+        valid_bounds = (
+            (float(vb_raw[0]), float(vb_raw[1]), float(vb_raw[2]), float(vb_raw[3]))
+            if isinstance(vb_raw, list) and len(vb_raw) == 4
+            else None
+        )
+        if "matrix" in data and data["matrix"] is not None:
+            return cls.from_matrix(
+                data["matrix"],
+                width_m=float(data.get("width_m", 10.0)),
+                height_m=float(data.get("height_m", 10.0)),
+                zones=zones,
+                floor_error_m=floor_error_m,
+                valid_bounds=valid_bounds,
+            )
+        img_pts = [(float(p[0]), float(p[1])) for p in data["image_points"]]
+        wld_pts = [(float(p[0]), float(p[1])) for p in data["world_points"]]
         width_m = float(data.get("width_m", max(p[0] for p in wld_pts) or 10.0))
         height_m = float(data.get("height_m", max(p[1] for p in wld_pts) or 10.0))
         return cls(
@@ -96,10 +172,12 @@ class FloorplanHomography:
             width_m=width_m,
             height_m=height_m,
             zones=zones,
+            floor_error_m=floor_error_m,
+            valid_bounds=valid_bounds,
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "image_points": [
                 [round(float(x), 2), round(float(y), 2)] for x, y in self.image_points
             ],
@@ -110,6 +188,13 @@ class FloorplanHomography:
             "height_m": round(float(self.height_m), 3),
             "zones": [z.to_dict() for z in self.zones],
         }
+        if self._matrix_override is not None:
+            out["matrix"] = [[float(v) for v in row] for row in self._matrix.tolist()]
+        if self.floor_error_m != 0.35:
+            out["floor_error_m"] = round(float(self.floor_error_m), 4)
+        if self.valid_bounds is not None:
+            out["valid_bounds"] = [round(float(v), 3) for v in self.valid_bounds]
+        return out
 
     def save_json(self, path: str | Path) -> None:
         Path(path).write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
@@ -119,6 +204,78 @@ class FloorplanHomography:
         pt = np.array([[[float(image_xy[0]), float(image_xy[1])]]], dtype=np.float32)
         out = cv2.perspectiveTransform(pt, self._matrix)[0, 0]
         return (float(out[0]), float(out[1]))
+
+    def project_with_covariance(
+        self,
+        image_xy: tuple[float, float],
+        *,
+        pixel_sigma: float = 4.0,
+        margin_m: float = 5.0,
+    ) -> tuple[tuple[float, float], tuple[float, float, float]] | None:
+        """Project ``image_xy`` to world meters with 2x2 covariance ``(cxx, cxy, cyy)``.
+
+        Combines analytical homography Jacobian propagation of ``pixel_sigma`` with the
+        per-camera ``floor_error_m`` residual floor so biased or far-field views cannot
+        over-dominate fusion. Returns ``None`` for unstable near-horizon or out-of-bounds
+        projections.
+        """
+        u, v = float(image_xy[0]), float(image_xy[1])
+        h = self._matrix
+        w = h[2, 0] * u + h[2, 1] * v + h[2, 2]
+        if not np.isfinite(w) or abs(float(w)) < 1e-4:
+            return None
+        wx = float((h[0, 0] * u + h[0, 1] * v + h[0, 2]) / w)
+        wy = float((h[1, 0] * u + h[1, 1] * v + h[1, 2]) / w)
+        if not (np.isfinite(wx) and np.isfinite(wy)):
+            return None
+
+        bounds = self.valid_bounds or (
+            -margin_m,
+            -margin_m,
+            self.width_m + margin_m,
+            self.height_m + margin_m,
+        )
+        if wx < bounds[0] or wx > bounds[2] or wy < bounds[1] or wy > bounds[3]:
+            return None
+
+        inv_w = 1.0 / float(w)
+        j00 = (float(h[0, 0]) - wx * float(h[2, 0])) * inv_w
+        j01 = (float(h[0, 1]) - wx * float(h[2, 1])) * inv_w
+        j10 = (float(h[1, 0]) - wy * float(h[2, 0])) * inv_w
+        j11 = (float(h[1, 1]) - wy * float(h[2, 1])) * inv_w
+
+        sp2 = max(0.25, float(pixel_sigma)) ** 2
+        floor2 = float(self.floor_error_m) ** 2
+        cxx = (j00 * j00 + j01 * j01) * sp2 + floor2
+        cxy = (j00 * j10 + j01 * j11) * sp2
+        cyy = (j10 * j10 + j11 * j11) * sp2 + floor2
+        # Clamp extreme far-field variances so matrix inversion stays well-conditioned.
+        max_var = 25.0
+        if not (np.isfinite(cxx) and np.isfinite(cxy) and np.isfinite(cyy)):
+            return None
+        cxx = min(max(cxx, 1e-4), max_var)
+        cyy = min(max(cyy, 1e-4), max_var)
+        max_cov = 0.99 * float(np.sqrt(cxx * cyy))
+        cxy = float(np.clip(cxy, -max_cov, max_cov))
+        return (wx, wy), (cxx, cxy, cyy)
+
+    def calibrate_floor_error(
+        self,
+        held_out_image_points: list[tuple[float, float]],
+        held_out_world_points: list[tuple[float, float]],
+        *,
+        min_floor_m: float = 0.15,
+    ) -> float:
+        """Estimate and update ``floor_error_m`` from held-out landmark reprojection RMS error."""
+        if len(held_out_image_points) != len(held_out_world_points) or not held_out_image_points:
+            raise ValueError("Need at least one held-out (image, world) landmark pair.")
+        sq_errs = []
+        for ipt, wpt in zip(held_out_image_points, held_out_world_points, strict=True):
+            px, py = self.project(ipt)
+            sq_errs.append((px - wpt[0]) ** 2 + (py - wpt[1]) ** 2)
+        rms = float(np.sqrt(np.mean(sq_errs)))
+        self.floor_error_m = max(float(min_floor_m), rms)
+        return self.floor_error_m
 
     def locate_zone(self, world_xy: tuple[float, float]) -> str | None:
         for zone in self.zones:
@@ -134,7 +291,16 @@ class FloorplanHomography:
     ) -> tuple[tuple[float, float], str | None]:
         """Project a track observation, accumulate heatmap & dwell metrics, and return (world_xy, zone)."""
         wx, wy = self.project(foot_xy)
-        self._trajectories.setdefault(track_id, []).append((wx, wy))
+        traj = self._trajectories.get(track_id)
+        if traj is None:
+            traj = deque(maxlen=self.max_trajectory_points)
+            self._trajectories[track_id] = traj
+        else:
+            self._trajectories.move_to_end(track_id)
+        traj.append((wx, wy))
+        if self.max_trajectories is not None:
+            while len(self._trajectories) > self.max_trajectories:
+                self._trajectories.popitem(last=False)
 
         gx = int(
             np.clip(

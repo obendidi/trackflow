@@ -18,6 +18,8 @@ mod image;
 #[cfg(feature = "python")]
 mod interop;
 #[cfg(feature = "python")]
+mod multicam;
+#[cfg(feature = "python")]
 mod nltrack;
 #[cfg(feature = "python")]
 mod postproc;
@@ -43,5 +45,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<trackers::NativeOcSortTracker>()?;
     m.add_class::<trackers::NativeBoostTracker>()?;
     m.add_class::<nltrack::NativeNonLinearTracker>()?;
+    m.add_class::<multicam::NativeWorldFusion>()?;
     Ok(())
 }

@@ -40,6 +40,7 @@ from trackflow.inspector import serve_inspector
 from trackflow.lines import CountingLine
 from trackflow.mask_fallback import MaskFallbackConfig
 from trackflow.models import MASK_REGISTRY, MODEL_REGISTRY, REID_REGISTRY, VLM_REGISTRY
+from trackflow.multicam import CameraSpec, MultiCameraPipeline
 from trackflow.pipeline import TrackflowPipeline, fresh_run_dir
 from trackflow.reid import export_search_prompts, search_track_cards
 
@@ -156,6 +157,13 @@ def run(
             "Off by default; leaves live stream() untouched.",
         ),
     ] = False,
+    postprocess_mode: Annotated[
+        str | None,
+        typer.Option(
+            "--postprocess-mode",
+            help="Post-processing mode: off, offline, or stream (bounded-RAM sliding window for live runs).",
+        ),
+    ] = None,
     cmc: Annotated[
         bool,
         typer.Option(
@@ -218,7 +226,42 @@ def run(
         ),
     ] = None,
     save_video: Annotated[
-        bool, typer.Option("--save-video/--no-video", help="Save annotated MP4 video.")
+        bool | None,
+        typer.Option(
+            "--save-video/--no-video",
+            help="Save annotated MP4 video (defaults to off when --roll-seconds is set).",
+        ),
+    ] = None,
+    roll_seconds: Annotated[
+        float | None,
+        typer.Option(
+            "--roll-seconds",
+            min=1.0,
+            help="Roll immutable Parquet/event segments every N seconds for 24/7 live runs.",
+        ),
+    ] = None,
+    max_segments: Annotated[
+        int | None,
+        typer.Option(
+            "--max-segments",
+            min=1,
+            help="Maximum closed segments to retain on disk in rolling mode (oldest evicted).",
+        ),
+    ] = None,
+    read_timeout: Annotated[
+        float,
+        typer.Option(
+            "--read-timeout",
+            min=0.5,
+            help="Seconds before a stalled RTSP/HTTP stream triggers reconnect.",
+        ),
+    ] = 5.0,
+    reconnect: Annotated[
+        bool,
+        typer.Option(
+            "--reconnect/--no-reconnect",
+            help="Auto-reconnect dropped RTSP/HTTP streams with exponential backoff.",
+        ),
     ] = True,
     export: Annotated[
         str, typer.Option("--export", help="Comma-separated exports: parquet,jsonl,csv,mot,html.")
@@ -256,6 +299,7 @@ def run(
             mask_fallback=mask_fallback,
             mask_fallback_config=mf_cfg,
             postprocess=postprocess,
+            postprocess_mode=postprocess_mode,  # type: ignore[arg-type]
             query=query,
             query_threshold=query_threshold,
             anonymize=anonymize,  # type: ignore[arg-type]
@@ -278,16 +322,21 @@ def run(
                     progress.update(task_id, total=total)
                 progress.update(task_id, completed=done, description=f"Tracking ({fps:.1f} FPS)")
 
+            effective_save_video = (roll_seconds is None) if save_video is None else save_video
             summary = pipeline.run(
                 source,
                 output_dir=output,
                 skip=skip,
                 fps=fps,
                 max_frames=max_frames,
-                save_video=save_video,
+                save_video=effective_save_video,
                 exports=export_list,
                 display=display,
                 progress_callback=_on_progress,
+                roll_seconds=roll_seconds,
+                max_segments=max_segments,
+                reconnect=reconnect,
+                read_timeout_s=read_timeout,
             )
 
     table = Table(title="Run Summary", show_header=False, box=None)
@@ -697,6 +746,154 @@ def info(
     if recommended_command is not None:
         table.add_row("GPU Acceleration", f"[bold yellow]{recommended_command}[/]")
     console.print(table)
+
+
+def _parse_camera_spec(spec: str) -> CameraSpec:
+    """Parse ``id=source@homography.json`` (use ``@`` before the homography path)."""
+    cam_id, sep_eq, rest = spec.partition("=")
+    source, sep_at, hom_path = rest.rpartition("@")
+    if not sep_eq or not sep_at or not cam_id.strip() or not source.strip() or not hom_path.strip():
+        raise ValueError(
+            f"--camera {spec!r} must follow 'id=source@homography.json' "
+            "(e.g. cam0=cam0.mp4@cam0_homography.json)."
+        )
+    return CameraSpec(id=cam_id.strip(), source=source.strip(), homography=hom_path.strip())
+
+
+@app.command()
+def multi(
+    config: Annotated[
+        Path | None,
+        typer.Argument(help="Optional multi-camera JSON config file."),
+    ] = None,
+    camera: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--camera",
+            help="Camera spec 'id=source@homography.json'. Repeat for each calibrated view.",
+        ),
+    ] = None,
+    model: Annotated[
+        str | None, typer.Option("--model", "-m", help="Detector preset or ONNX path.")
+    ] = None,
+    tracker: Annotated[
+        str | None, typer.Option("--tracker", "-t", help="Per-camera 2D tracker.")
+    ] = None,
+    device: Annotated[
+        str | None, typer.Option("--device", "-d", help="Device: auto, cpu, coreml, cuda, tensorrt.")
+    ] = None,
+    reid: Annotated[
+        str | None, typer.Option("--reid", help="Cross-camera person Re-ID: none, osnet, color.")
+    ] = None,
+    vlm: Annotated[
+        str | None, typer.Option("--vlm", help="Optional VLM for natural-language track search.")
+    ] = None,
+    anonymize: Annotated[
+        str | None, typer.Option("--anonymize", help="Privacy mode: none, blur, pixelate, face-blur, skeleton.")
+    ] = None,
+    world_line: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--world-line",
+            help="Deduplicated counting line in floorplan meters: [name=]x1,y1,x2,y2.",
+        ),
+    ] = None,
+    roll_seconds: Annotated[
+        float | None,
+        typer.Option("--roll-seconds", min=1.0, help="Roll atomic Parquet segments every N seconds."),
+    ] = None,
+    max_segments: Annotated[
+        int | None, typer.Option("--max-segments", min=1, help="Max closed rolling segments on disk.")
+    ] = None,
+    max_frames: Annotated[
+        int | None, typer.Option("--max-frames", min=1, help="Stop after N synchronized ticks.")
+    ] = None,
+    fps: Annotated[
+        float | None, typer.Option("--fps", help="Override source frame rate.")
+    ] = None,
+    output: Annotated[
+        Path | None, typer.Option("--output", "-o", help="Output directory (fresh runs/ subdir by default).")
+    ] = None,
+) -> None:
+    """Fuse 2+ calibrated cameras into shared floorplan coordinates with world-space tracking."""
+    with _user_errors():
+        parsed_lines = [
+            CountingLine.parse(spec, f"world-line-{i}")
+            for i, spec in enumerate(world_line or [], 1)
+        ]
+        if config is not None:
+            overrides: dict[str, Any] = {
+                "model": model,
+                "tracker": tracker,
+                "device": device or _default_device(),
+                "reid": reid,
+                "vlm": vlm,
+                "anonymize": anonymize,
+            }
+            if parsed_lines:
+                overrides["world_lines"] = parsed_lines
+            pipe = MultiCameraPipeline.from_config(config, **overrides)
+        elif camera:
+            cam_specs = [_parse_camera_spec(c) for c in camera]
+            pipe = MultiCameraPipeline(
+                cam_specs,
+                model=model or "rtdetr-v2-r18",
+                tracker=tracker or "bytetrack",
+                device=device or _default_device(),
+                reid=(reid or "none"),  # type: ignore[arg-type]
+                vlm=vlm,  # type: ignore[arg-type]
+                anonymize=(anonymize or "none"),  # type: ignore[arg-type]
+                world_lines=parsed_lines,
+            )
+        else:
+            raise ValueError("Provide a multi-camera config.json argument or repeat --camera id=src@hom.json.")
+
+        summary = pipe.run(
+            output_dir=output,
+            max_frames=max_frames,
+            fps=fps,
+            roll_seconds=roll_seconds,
+            max_segments=max_segments,
+        )
+
+    table = Table(title="Multi-Camera Run Summary", show_header=False, box=None)
+    table.add_row("Cameras", ", ".join(summary.cameras))
+    table.add_row("Fusion Backend", f"[bold green]{summary.fusion_backend}[/]")
+    table.add_row("Ticks", str(summary.ticks))
+    table.add_row("Unique Global Tracks", f"[bold]{summary.unique_global_tracks}[/]")
+    for name, counts in summary.world_line_counts.items():
+        table.add_row(f"World Line {name}", f"[bold]{counts['in']}[/] in · [bold]{counts['out']}[/] out")
+    for k, v in summary.output_files.items():
+        table.add_row(f"Output ({k})", f"[dim]{v}[/]")
+    console.print(table)
+
+
+@app.command()
+def mcp(
+    runs_dir: Annotated[
+        Path,
+        typer.Argument(help="Directory containing completed or live Trackflow runs."),
+    ] = Path("runs"),
+    export_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--export-dir",
+            help="Directory where `export_clip` writes anonymized MP4 clips (default: <runs_dir>/_mcp_clips).",
+        ),
+    ] = None,
+    allow_raw_clips: Annotated[
+        bool,
+        typer.Option(
+            "--allow-raw-clips",
+            help="Allow `export_clip(anonymize='none')` on non-anonymized runs (off by default).",
+        ),
+    ] = False,
+) -> None:
+    """Start the local Trackflow MCP stdio server (needs the optional [mcp] extra)."""
+    with _user_errors():
+        from trackflow.mcp_server import serve_mcp
+
+        serve_mcp(runs_dir, export_dir=export_dir, allow_raw_clips=allow_raw_clips)
 
 
 @app.command()

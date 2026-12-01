@@ -203,6 +203,9 @@ class RunSummary:
     tracking_threshold: float | None = None
     mask_fallback: dict[str, Any] | None = None
     postprocessed: bool = False
+    start_wall_time_utc: str | None = None
+    stream_health: dict[str, Any] | None = None
+    video_segments: list[dict[str, Any]] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -238,4 +241,10 @@ class RunSummary:
         }
         if self.mask_fallback is not None:
             out["mask_fallback"] = self.mask_fallback
+        if self.start_wall_time_utc is not None:
+            out["start_wall_time_utc"] = self.start_wall_time_utc
+        if self.stream_health is not None:
+            out["stream_health"] = self.stream_health
+        if self.video_segments is not None:
+            out["video_segments"] = self.video_segments
         return out

@@ -10,7 +10,9 @@ image-space smoothing of box jitter.
 from __future__ import annotations
 
 import time
+from collections import deque
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Any
 
 import numpy as np
@@ -1593,6 +1595,7 @@ def _postprocess_tracks_core(
     frame_stride: int = 1,
     allow_long_reid_merge: bool = False,
     min_exit_gap_frames: int = 8,
+    reid_prior: tuple[float, float, float] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
     """Core post-processing engine returning ``(out_rows, source_row_indices, stats)``."""
     arr = np.asarray(rows, dtype=np.float64).reshape(-1, 7)
@@ -1667,6 +1670,14 @@ def _postprocess_tracks_core(
     reid_trust, mu_same, _p50_diff, p70_diff = _calibrate_reid(
         raw_tracks, frames, confs, max_ioa, embeddings, emb_valid
     )
+    if reid_prior is not None:
+        p_trust, p_mu, p_p70 = reid_prior
+        if reid_trust <= 0.0 and p_trust > 0.0:
+            reid_trust, mu_same, p70_diff = p_trust, p_mu, p_p70
+        elif reid_trust > 0.0 and p_trust > 0.0:
+            reid_trust = 0.25 * reid_trust + 0.75 * p_trust
+            mu_same = 0.25 * mu_same + 0.75 * p_mu
+            p70_diff = 0.25 * p70_diff + 0.75 * p_p70
 
     # Stage 1: Suspect-transition track splitting
     crossing_swaps: list[tuple[float, int, int]] = []
@@ -1871,6 +1882,7 @@ def _postprocess_tracks_core(
         "reid_merges": len(reid_merge_events),
         "splits": n_splits,
         "reid_merge_events": reid_merge_events,
+        "reid_calibration": (float(reid_trust), float(mu_same), float(p70_diff)),
     }
     return out[out_order], src_idx[out_order], stats
 
@@ -2065,4 +2077,442 @@ def postprocess_records(
     )
 
 
-__all__ = ["PostprocessResult", "postprocess_records", "postprocess_tracks_array"]
+@dataclass(slots=True)
+class _BufferedFrame:
+    """Single frame held inside :class:`StreamingPostprocessor`'s bounded sliding window."""
+
+    frame_idx: int
+    timestamp_s: float
+    wall_time_utc: datetime | None
+    generation: int
+    records: list[dict[str, Any]]
+    embeddings: list[np.ndarray | None]
+    cmc_warp: np.ndarray | None
+
+
+class StreamingPostprocessor:
+    """Bounded-RAM sliding-window post-processor for live / 24/7 streams.
+
+    Runs the split/stitch/interpolate/smooth engine over a rolling window with fixed emit delay
+    ``delay_s``. Uses strictly window-local frame indices (so CMC arrays stay O(window) even
+    after millions of frames), preserves real monotonic and UTC timestamps on interpolated rows,
+    stabilizes Re-ID calibration with an EMA prior, and pins committed canonical IDs (rejecting
+    any window merge that would conflate two already-published canonical IDs).
+    """
+
+    def __init__(
+        self,
+        *,
+        fps: float = 30.0,
+        frame_width: int | None = None,
+        frame_height: int | None = None,
+        frame_stride: int = 1,
+        window_s: float = 10.0,
+        delay_s: float = 3.0,
+        step_s: float = 1.0,
+        overlap_s: float = 2.0,
+        allow_long_reid_merge: bool = False,
+        min_exit_gap_frames: int = 8,
+    ) -> None:
+        if fps <= 0 or not np.isfinite(fps):
+            raise ValueError("fps must be positive and finite.")
+        if delay_s <= 0 or step_s <= 0 or overlap_s < 0 or window_s <= delay_s:
+            raise ValueError("Require window_s > delay_s > 0, step_s > 0, and overlap_s >= 0.")
+        self.fps = float(fps)
+        self.frame_width = frame_width
+        self.frame_height = frame_height
+        self.frame_stride = max(1, int(frame_stride))
+        self.window_s = float(window_s)
+        self.delay_s = float(delay_s)
+        self.step_s = float(step_s)
+        self.overlap_s = float(overlap_s)
+        self.allow_long_reid_merge = bool(allow_long_reid_merge)
+        self.min_exit_gap_frames = int(min_exit_gap_frames)
+
+        self._delay_frames = max(self.frame_stride, int(round(self.delay_s * self.fps)))
+        self._step_frames = max(self.frame_stride, int(round(self.step_s * self.fps)))
+        self._overlap_frames = max(0, int(round(self.overlap_s * self.fps)))
+        self._window_frames = max(
+            self._delay_frames + self._overlap_frames + self._step_frames,
+            int(round(self.window_s * self.fps)),
+        )
+
+        self._frames: deque[_BufferedFrame] = deque()
+        self._last_committed_frame: int = -1
+        self._last_step_frame: int = -1
+        self._next_canonical_id: int = 1
+        self._obs_to_cid: dict[tuple[int, int], int] = {}
+        self._raw_to_cid: dict[int, tuple[int, int]] = {}
+        self._track_first_frame: dict[int, int] = {}
+        self._track_hits: dict[int, int] = {}
+        self._track_last_frame: dict[int, int] = {}
+        self._reid_prior: tuple[float, float, float] | None = None
+
+        self.total_committed_rows: int = 0
+        self.total_interpolated_rows: int = 0
+        self.total_windows_run: int = 0
+        self.total_conflicts_rejected: int = 0
+
+    @property
+    def buffered_frames(self) -> int:
+        return len(self._frames)
+
+    def push(
+        self,
+        frame_idx: int,
+        timestamp_s: float,
+        records: list[dict[str, Any]],
+        embeddings: list[np.ndarray | None] | None = None,
+        cmc_warp: np.ndarray | None = None,
+        *,
+        wall_time_utc: datetime | None = None,
+        generation: int = 1,
+    ) -> list[dict[str, Any]]:
+        """Push one raw frame's observations and return any newly finalized records."""
+        embs = list(embeddings) if embeddings is not None else [None] * len(records)
+        if len(embs) != len(records):
+            raise ValueError("embeddings length must match records length.")
+        warp = None if cmc_warp is None else np.asarray(cmc_warp, dtype=np.float32)
+        self._frames.append(
+            _BufferedFrame(
+                frame_idx=int(frame_idx),
+                timestamp_s=float(timestamp_s),
+                wall_time_utc=wall_time_utc,
+                generation=int(generation),
+                records=[dict(r) for r in records],
+                embeddings=embs,
+                cmc_warp=warp,
+            )
+        )
+
+        latest_f = int(frame_idx)
+        commit_cutoff = latest_f - self._delay_frames
+        if commit_cutoff <= self._last_committed_frame:
+            return []
+        if (
+            self._last_step_frame >= 0
+            and latest_f - self._last_step_frame < self._step_frames
+            and latest_f - self._frames[0].frame_idx < self._window_frames
+        ):
+            return []
+        self._last_step_frame = latest_f
+        return self._commit_up_to(commit_cutoff)
+
+    def flush(self) -> list[dict[str, Any]]:
+        """Finalize all remaining buffered frames and reset window state (preserving ID counter)."""
+        if not self._frames:
+            return []
+        latest_f = self._frames[-1].frame_idx
+        emitted = self._commit_up_to(latest_f)
+        self._frames.clear()
+        self._obs_to_cid.clear()
+        self._raw_to_cid.clear()
+        self._last_committed_frame = latest_f
+        self._last_step_frame = latest_f
+        return emitted
+
+    def _interpolate_frame_meta(
+        self,
+        f_abs: int,
+        frame_meta: dict[int, tuple[float, datetime | None, int]],
+        sorted_frames: list[int],
+    ) -> tuple[float, datetime | None, int]:
+        exact = frame_meta.get(f_abs)
+        if exact is not None:
+            return exact
+        if not sorted_frames:
+            return f_abs / self.fps, None, 1
+        pos = int(np.searchsorted(sorted_frames, f_abs))
+        if pos <= 0:
+            f0 = sorted_frames[0]
+            ts0, wt0, g0 = frame_meta[f0]
+            dt = (f_abs - f0) / self.fps
+            return ts0 + dt, (None if wt0 is None else wt0 + timedelta(seconds=dt)), g0
+        if pos >= len(sorted_frames):
+            f1 = sorted_frames[-1]
+            ts1, wt1, g1 = frame_meta[f1]
+            dt = (f_abs - f1) / self.fps
+            return ts1 + dt, (None if wt1 is None else wt1 + timedelta(seconds=dt)), g1
+        f0 = sorted_frames[pos - 1]
+        f1 = sorted_frames[pos]
+        ts0, wt0, g0 = frame_meta[f0]
+        ts1, wt1, _ = frame_meta[f1]
+        alpha = (f_abs - f0) / max(1, f1 - f0)
+        ts = ts0 + alpha * (ts1 - ts0)
+        wt: datetime | None = None
+        if wt0 is not None and wt1 is not None:
+            wt = wt0 + timedelta(seconds=alpha * (wt1 - wt0).total_seconds())
+        elif wt0 is not None:
+            wt = wt0 + timedelta(seconds=ts - ts0)
+        return ts, wt, g0
+
+    def _commit_up_to(self, commit_cutoff: int) -> list[dict[str, Any]]:
+        if not self._frames:
+            return []
+        f_min = self._frames[0].frame_idx
+        f_max = self._frames[-1].frame_idx
+        win_len = f_max - f_min + 1
+
+        frame_meta: dict[int, tuple[float, datetime | None, int]] = {}
+        sorted_frames: list[int] = []
+        flat_records: list[dict[str, Any]] = []
+        flat_embs: list[np.ndarray | None] = []
+        raw_tids: list[int] = []
+        has_cmc = False
+        cmc_warps = np.broadcast_to(
+            np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32),
+            (win_len, 2, 3),
+        ).copy()
+        cmc_valid = np.zeros((win_len,), dtype=bool)
+
+        for bf in self._frames:
+            frame_meta[bf.frame_idx] = (bf.timestamp_s, bf.wall_time_utc, bf.generation)
+            sorted_frames.append(bf.frame_idx)
+            if bf.cmc_warp is not None and bf.cmc_warp.shape == (2, 3):
+                cmc_warps[bf.frame_idx - f_min] = bf.cmc_warp
+                cmc_valid[bf.frame_idx - f_min] = True
+                has_cmc = True
+            for rec, emb in zip(bf.records, bf.embeddings, strict=True):
+                flat_records.append(rec)
+                flat_embs.append(emb)
+                raw_tids.append(int(rec["track_id"]))
+
+        if not flat_records:
+            self._last_committed_frame = max(self._last_committed_frame, commit_cutoff)
+            self._evict_old(commit_cutoff)
+            return []
+
+        # Build strictly window-local [f_local, raw_tid, x1, y1, x2, y2, conf] rows.
+        rows = np.array(
+            [
+                (
+                    int(r["frame_idx"]) - f_min,
+                    int(r["track_id"]),
+                    float(r["x1"]),
+                    float(r["y1"]),
+                    float(r["x2"]),
+                    float(r["y2"]),
+                    float(r["confidence"]),
+                )
+                for r in flat_records
+            ],
+            dtype=np.float64,
+        )
+        class_ids = np.array([int(r["class_id"]) for r in flat_records], dtype=np.int64)
+        class_name_by_id: dict[int, str] = {}
+        for r in flat_records:
+            cid = int(r["class_id"])
+            class_name_by_id.setdefault(cid, str(r["class_name"]))
+
+        emb_dim = next((int(e.shape[0]) for e in flat_embs if e is not None), 0)
+        emb_dense: np.ndarray | None = None
+        emb_valid: np.ndarray | None = None
+        if emb_dim > 0:
+            emb_dense = np.zeros((len(flat_embs), emb_dim), dtype=np.float32)
+            emb_valid = np.zeros((len(flat_embs),), dtype=bool)
+            for idx_e, emb in enumerate(flat_embs):
+                if emb is not None:
+                    emb_dense[idx_e] = np.asarray(emb, dtype=np.float32)
+                    emb_valid[idx_e] = True
+
+        out_rows, src_idx, stats = _postprocess_tracks_core(
+            rows,
+            fps=self.fps,
+            frame_width=self.frame_width,
+            frame_height=self.frame_height,
+            embeddings=emb_dense,
+            emb_valid=emb_valid,
+            cmc_warps=cmc_warps if has_cmc else None,
+            cmc_valid=cmc_valid if has_cmc else None,
+            class_ids=class_ids,
+            frame_stride=self.frame_stride,
+            allow_long_reid_merge=self.allow_long_reid_merge,
+            min_exit_gap_frames=self.min_exit_gap_frames,
+            reid_prior=self._reid_prior,
+        )
+        self.total_windows_run += 1
+        cal = stats.get("reid_calibration")
+        if cal is not None and cal[0] > 0.0:
+            self._reid_prior = cal
+
+        abs_frames = np.rint(out_rows[:, 0]).astype(np.int64) + f_min
+        win_tids = np.rint(out_rows[:, 1]).astype(np.int64)
+        src_list = src_idx.tolist()
+
+        # Group window rows by window-local track ID and resolve pinned canonical IDs.
+        by_wtid: dict[int, list[int]] = {}
+        for row_pos, wt in enumerate(win_tids.tolist()):
+            by_wtid.setdefault(wt, []).append(row_pos)
+
+        # Pass 1: Resolve all overlap-anchored fragments first so their claimed canonical IDs
+        # cannot be inherited by a post-overlap split suffix sharing the same raw_track_id.
+        wt_info: dict[int, tuple[list[tuple[int, int]], set[int]]] = {}
+        claimed_cids: set[int] = set()
+        for wt, positions in by_wtid.items():
+            overlap_cids: list[tuple[int, int]] = []
+            raw_cids: set[int] = set()
+            for pos in positions:
+                f_abs = int(abs_frames[pos])
+                si = src_list[pos]
+                if si >= 0:
+                    rtid = raw_tids[si]
+                    if f_abs <= self._last_committed_frame:
+                        hit = self._obs_to_cid.get((f_abs, rtid))
+                        if hit is not None:
+                            overlap_cids.append((f_abs, hit))
+                    rc = self._raw_to_cid.get(rtid)
+                    if rc is not None:
+                        raw_cids.add(rc[0])
+            wt_info[wt] = (overlap_cids, raw_cids)
+            for _, cid_o in overlap_cids:
+                claimed_cids.add(cid_o)
+
+        row_cid: dict[int, int] = {}
+        for wt, positions in by_wtid.items():
+            overlap_cids, raw_cids = wt_info[wt]
+            unique_overlap = {c for _, c in overlap_cids}
+            if len(unique_overlap) == 1:
+                pinned = next(iter(unique_overlap))
+                for pos in positions:
+                    row_cid[pos] = pinned
+            elif len(unique_overlap) == 0:
+                unclaimed_raw = raw_cids - claimed_cids
+                if len(unclaimed_raw) == 1:
+                    pinned = next(iter(unclaimed_raw))
+                    claimed_cids.add(pinned)
+                else:
+                    pinned = self._next_canonical_id
+                    self._next_canonical_id += 1
+                for pos in positions:
+                    row_cid[pos] = pinned
+            else:
+                # Conflict guard: window attempted to merge two already-published canonical IDs.
+                self.total_conflicts_rejected += 1
+                for pos in positions:
+                    f_abs = int(abs_frames[pos])
+                    si = src_list[pos]
+                    if si >= 0:
+                        rtid = raw_tids[si]
+                        hit = self._obs_to_cid.get((f_abs, rtid))
+                        if hit is not None:
+                            row_cid[pos] = hit
+                            continue
+                        rc = self._raw_to_cid.get(rtid)
+                        if rc is not None:
+                            row_cid[pos] = rc[0]
+                            continue
+                    # Interpolated or newly birthed post-commit row: follow nearest committed anchor.
+                    nearest_cid = min(overlap_cids, key=lambda pair: abs(pair[0] - f_abs))[1]
+                    row_cid[pos] = nearest_cid
+
+        # Resolve per-canonical class for interpolated rows.
+        cid_class: dict[int, tuple[int, str]] = {}
+        for pos, si in enumerate(src_list):
+            if si >= 0:
+                cid = row_cid[pos]
+                if cid not in cid_class:
+                    orig = flat_records[si]
+                    cid_class[cid] = (int(orig["class_id"]), str(orig["class_name"]))
+        default_cls = (0, class_name_by_id.get(0, "object"))
+
+        emitted: list[dict[str, Any]] = []
+        seen_emit_key: set[tuple[int, int]] = set()
+        for pos in range(len(out_rows)):
+            f_abs = int(abs_frames[pos])
+            if f_abs <= self._last_committed_frame or f_abs > commit_cutoff:
+                continue
+            cid = row_cid[pos]
+            if (f_abs, cid) in seen_emit_key:
+                continue
+            seen_emit_key.add((f_abs, cid))
+
+            si = src_list[pos]
+            x1, y1, x2, y2, conf = [float(v) for v in out_rows[pos, 2:7].tolist()]
+            first_f = self._track_first_frame.get(cid)
+            if first_f is None:
+                self._track_first_frame[cid] = f_abs
+                first_f = f_abs
+            age = max(1, (f_abs - first_f) // self.frame_stride + 1)
+            self._track_last_frame[cid] = f_abs
+
+            if si >= 0:
+                hits = self._track_hits.get(cid, 0) + 1
+                self._track_hits[cid] = hits
+                orig = flat_records[si]
+                rtid = raw_tids[si]
+                self._obs_to_cid[(f_abs, rtid)] = cid
+                self._raw_to_cid[rtid] = (cid, f_abs)
+                cls_id = int(orig["class_id"])
+                cls_name = str(orig["class_name"])
+                ts_s, wt, gen = self._interpolate_frame_meta(f_abs, frame_meta, sorted_frames)
+                ts_s = float(orig.get("timestamp_s", ts_s))
+                recovered = bool(orig.get("recovered", False))
+                q_score = orig.get("query_score")
+                q_match = bool(orig.get("query_match", True))
+            else:
+                self.total_interpolated_rows += 1
+                hits = self._track_hits.setdefault(cid, 1)
+                cls_id, cls_name = cid_class.get(cid, default_cls)
+                ts_s, wt, gen = self._interpolate_frame_meta(f_abs, frame_meta, sorted_frames)
+                recovered = False
+                q_score = None
+                q_match = True
+
+            w = max(0.0, x2 - x1)
+            h = max(0.0, y2 - y1)
+            rec_out: dict[str, Any] = {
+                "frame_idx": f_abs,
+                "timestamp_s": round(ts_s, 4),
+                "track_id": cid,
+                "class_id": cls_id,
+                "class_name": cls_name,
+                "confidence": round(conf, 4),
+                "x1": round(x1, 2),
+                "y1": round(y1, 2),
+                "x2": round(x2, 2),
+                "y2": round(y2, 2),
+                "width": round(w, 2),
+                "height": round(h, 2),
+                "age": age,
+                "hits": hits,
+                "recovered": recovered,
+                "query_score": q_score,
+                "query_match": q_match,
+                "world_x": None,
+                "world_y": None,
+                "zone": None,
+                "wall_time_utc": wt,
+                "generation": gen,
+            }
+            emitted.append(rec_out)
+
+        self.total_committed_rows += len(emitted)
+        self._last_committed_frame = max(self._last_committed_frame, commit_cutoff)
+        self._evict_old(commit_cutoff)
+        return emitted
+
+    def _evict_old(self, commit_cutoff: int) -> None:
+        keep_from = commit_cutoff - self._overlap_frames
+        while self._frames and self._frames[0].frame_idx < keep_from:
+            self._frames.popleft()
+        stale_obs = [k for k in self._obs_to_cid if k[0] < keep_from]
+        for k in stale_obs:
+            del self._obs_to_cid[k]
+        stale_raw = [r for r, (_, lf) in self._raw_to_cid.items() if lf < keep_from]
+        for r in stale_raw:
+            del self._raw_to_cid[r]
+        stale_tracks = [
+            cid for cid, lf in self._track_last_frame.items() if lf < keep_from - self._window_frames
+        ]
+        for cid in stale_tracks:
+            self._track_last_frame.pop(cid, None)
+            self._track_first_frame.pop(cid, None)
+            self._track_hits.pop(cid, None)
+
+
+__all__ = [
+    "PostprocessResult",
+    "StreamingPostprocessor",
+    "postprocess_records",
+    "postprocess_tracks_array",
+]
