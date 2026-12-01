@@ -22,6 +22,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
       - name: Install uv
         uses: astral-sh/setup-uv@v5
       - name: Set up Node (web playground parity tests)
@@ -32,6 +34,10 @@ jobs:
         run: uv python install ${{ matrix.python-version }}
       - name: Install dependencies
         run: uv sync --python ${{ matrix.python-version }} --extra dev
+      - name: Run pure-Rust core tests & build WASM
+        run: |
+          cargo test
+          uv run python scripts/build_wasm.py
       - name: Lint with ruff
         run: uv run ruff check src tests scripts
       - name: Run tests
@@ -66,7 +72,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-      - uses: astral-sh/setup-uv@v5
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
       - run: uv sync --python 3.12 --extra dev --extra transformers
       - name: Run every detector on the reference video
         env:

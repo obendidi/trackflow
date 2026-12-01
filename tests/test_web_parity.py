@@ -1,8 +1,9 @@
-"""The browser playground (web/*.js) must behave exactly like the Python package.
+"""The browser studio (web/trackflow_core.wasm + web/*.js) must match Python/Rust native exactly.
 
 Replays recorded real-video detections (tests/fixtures/vtest_detections.json) through both the
-Python ``ByteTracker`` and ``web/tracker.js``, and random DETR outputs through both
-post-processors. Requires Node.js; skipped when ``node`` is not installed.
+Python/Rust native trackers (`ByteTracker` and `NonLinearTracker`) and the browser Rust-WASM
+bridge (`web/tracker.js`), verifies kinematic offline `--postprocess` parity, and checks DETR
+decoding and letterboxing. Requires Node.js; skipped when ``node`` is not installed.
 """
 
 from __future__ import annotations
@@ -16,26 +17,41 @@ import numpy as np
 import pytest
 
 from trackflow.detector import _letterbox, _unletterbox, postprocess_detr_outputs
+from trackflow.lines import CountingLine, LineCounter
+from trackflow.nltrack import NonLinearTracker
+from trackflow.postprocess import postprocess_tracks_array
+from trackflow.sinks import write_mot
 from trackflow.tracker import ByteTracker
-from trackflow.types import Detection
+from trackflow.types import Detection, Track
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests" / "fixtures" / "vtest_detections.json"
 REPLAY = ROOT / "tests" / "js" / "replay.mjs"
-THRESHOLD = 0.45  # TrackflowPipeline / playground default
+THRESHOLD = 0.45  # TrackflowPipeline / studio default
 
 node = shutil.which("node")
 
 
 def _python_replay(
-    frames: list[list[list[float]]], iou_buffer: float = 0.0
+    frames: list[list[list[float]]],
+    iou_buffer: float = 0.0,
+    kind: str = "bytetrack",
 ) -> list[dict[str, list]]:
-    tracker = ByteTracker(
-        track_high_thresh=THRESHOLD,
-        track_low_thresh=max(0.10, THRESHOLD * 0.35),
-        new_track_thresh=min(0.95, THRESHOLD + 0.05),
-        iou_buffer=iou_buffer,
-    )
+    if kind == "nltrack":
+        tracker = NonLinearTracker(
+            track_high_thresh=THRESHOLD,
+            track_low_thresh=max(0.10, THRESHOLD * 0.35),
+            new_track_thresh=min(0.95, THRESHOLD + 0.05),
+            iou_buffer=iou_buffer,
+            use_cmc=False,
+        )
+    else:
+        tracker = ByteTracker(
+            track_high_thresh=THRESHOLD,
+            track_low_thresh=max(0.10, THRESHOLD * 0.35),
+            new_track_thresh=min(0.95, THRESHOLD + 0.05),
+            iou_buffer=iou_buffer,
+        )
     out = []
     for dets in frames:
         tracks = tracker.update(
@@ -67,23 +83,122 @@ def _run_node(*args: str) -> object:
 
 
 @pytest.mark.skipif(node is None, reason="Node.js not installed")
+@pytest.mark.parametrize("kind", ["bytetrack", "nltrack"])
 @pytest.mark.parametrize("iou_buffer", [0.0, 0.3])
-def test_web_tracker_matches_python_tracker(iou_buffer: float) -> None:
+def test_web_wasm_trackers_match_python_exactly(kind: str, iou_buffer: float) -> None:
     fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
     # Buffered case on every 3rd frame: the low-FPS situation it exists for.
     stride = 1 if iou_buffer == 0.0 else 3
-    js = _run_node("tracker", str(FIXTURE), str(THRESHOLD), str(iou_buffer), str(stride))
+    js = _run_node("tracker", str(FIXTURE), str(THRESHOLD), str(iou_buffer), str(stride), kind)
 
     for name, frames in fixture["sequences"].items():
-        py = _python_replay(frames[::stride], iou_buffer)
+        py = _python_replay(frames[::stride], iou_buffer, kind=kind)
         assert len(js[name]) == len(py)
         for f, (p, j) in enumerate(zip(py, js[name], strict=True)):
             for key in ("tracks", "coasting"):
-                assert [t[0] for t in p[key]] == [t[0] for t in j[key]], f"{name} frame {f} {key}"
+                assert [t[0] for t in p[key]] == [t[0] for t in j[key]], (
+                    f"{kind} {name} frame {f} {key}"
+                )
                 if p[key]:
                     np.testing.assert_allclose(
-                        np.array(p[key])[:, 1:], np.array(j[key])[:, 1:], atol=1e-6
+                        np.array(p[key])[:, 1:], np.array(j[key])[:, 1:], atol=1e-9
                     )
+
+
+@pytest.mark.skipif(node is None, reason="Node.js not installed")
+def test_web_wasm_postprocess_matches_python_on_real_and_synthetic_tracks(tmp_path: Path) -> None:
+    # 1. Synthetic fragmented + multiclass + crossing-swap case
+    rows: list[list[float]] = []
+    class_ids: list[int] = []
+    # Crossing swap pair (tracks 1 & 2 swap IDs at frame 25)
+    for f in range(51):
+        xa = 40.0 + 6.0 * f
+        xb = 340.0 - 6.0 * f
+        tid_a, tid_b = (1, 2) if f < 25 else (2, 1)
+        rows.append([float(f), float(tid_a), xa - 20.0, 100.0, xa + 20.0, 200.0, 0.9])
+        class_ids.append(0)
+        rows.append([float(f), float(tid_b), xb - 20.0, 100.0, xb + 20.0, 200.0, 0.9])
+        class_ids.append(0)
+    # Fragmented linear track with a 10-frame gap (tracks 3 & 4, class 0) + different class (track 5, class 24)
+    for f in range(0, 15):
+        cx = 40.0 + 5.0 * f
+        rows.append([float(f), 3.0, cx - 20.0, 260.0, cx + 20.0, 360.0, 0.85])
+        class_ids.append(0)
+    for f in range(25, 40):
+        cx = 40.0 + 5.0 * f
+        rows.append([float(f), 4.0, cx - 20.0, 260.0, cx + 20.0, 360.0, 0.85])
+        class_ids.append(0)
+        rows.append([float(f), 5.0, cx - 18.0, 260.0, cx + 22.0, 360.0, 0.85])
+        class_ids.append(24)
+
+    case_path = tmp_path / "postproc_synth.json"
+    case_path.write_text(
+        json.dumps(
+            {
+                "rows": rows,
+                "class_ids": class_ids,
+                "fps": 30.0,
+                "frame_width": 640,
+                "frame_height": 480,
+                "frame_stride": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    wasm_out = _run_node("postproc_tracks", str(case_path))
+    py_out = postprocess_tracks_array(
+        np.array(rows, dtype=np.float64),
+        class_ids=np.array(class_ids, dtype=np.int64),
+        fps=30.0,
+        frame_width=640,
+        frame_height=480,
+        frame_stride=1,
+    )
+    wasm_arr = np.array(wasm_out["rows"], dtype=np.float64)
+    assert wasm_arr.shape == py_out.shape
+    assert np.rint(wasm_arr[:, 0]).astype(int).tolist() == np.rint(py_out[:, 0]).astype(int).tolist()
+    assert np.rint(wasm_arr[:, 1]).astype(int).tolist() == np.rint(py_out[:, 1]).astype(int).tolist()
+    np.testing.assert_allclose(wasm_arr[:, 2:], py_out[:, 2:], atol=1e-6)
+
+    # 2. Real-video recorded sequence tracked with ByteTracker -> offline postprocess
+    fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
+    for name, frames in fixture["sequences"].items():
+        tracked = _python_replay(frames, 0.0, kind="bytetrack")
+        real_rows = [
+            [float(f_idx), float(t[0]), t[1], t[2], t[3], t[4], 0.85]
+            for f_idx, fr in enumerate(tracked)
+            for t in fr["tracks"]
+        ]
+        real_path = tmp_path / f"postproc_{name}.json"
+        real_path.write_text(
+            json.dumps(
+                {
+                    "rows": real_rows,
+                    "class_ids": [0] * len(real_rows),
+                    "fps": 25.0,
+                    "frame_width": 768,
+                    "frame_height": 576,
+                    "frame_stride": 1,
+                }
+            ),
+            encoding="utf-8",
+        )
+        w_res = _run_node("postproc_tracks", str(real_path))
+        p_res = postprocess_tracks_array(
+            np.array(real_rows, dtype=np.float64),
+            class_ids=np.zeros((len(real_rows),), dtype=np.int64),
+            fps=25.0,
+            frame_width=768,
+            frame_height=576,
+            frame_stride=1,
+        )
+        w_arr = np.array(w_res["rows"], dtype=np.float64)
+        assert w_arr.shape == p_res.shape, name
+        assert (
+            np.rint(w_arr[:, 1]).astype(int).tolist()
+            == np.rint(p_res[:, 1]).astype(int).tolist()
+        ), f"ID mismatch on {name}"
+        np.testing.assert_allclose(w_arr[:, 2:], p_res[:, 2:], atol=1e-6)
 
 
 @pytest.mark.skipif(node is None, reason="Node.js not installed")
@@ -140,7 +255,8 @@ def test_tracker_quality_on_recorded_detections() -> None:
 
 
 @pytest.mark.skipif(node is None, reason="Node.js not installed")
-def test_web_multiclass_tracks_match_python(tmp_path: Path):
+@pytest.mark.parametrize("kind", ["bytetrack", "nltrack"])
+def test_web_multiclass_tracks_match_python(tmp_path: Path, kind: str) -> None:
     frames = [
         [[0, 0, 80, 100, 0.9, 0], [10, 10, 60, 70, 0.85, 24]],
         [[11, 10, 61, 70, 0.3, 24]],
@@ -148,11 +264,11 @@ def test_web_multiclass_tracks_match_python(tmp_path: Path):
     ]
     path = tmp_path / "mixed.json"
     path.write_text(json.dumps({"sequences": {"mixed": frames}}))
-    js = _run_node("tracker", str(path), str(THRESHOLD))["mixed"]
-    py = _python_replay(frames)
-    assert [[t[0] for t in f["tracks"]] for f in js] == [[1, 2], [2], [1, 2]]
+    js = _run_node("tracker", str(path), str(THRESHOLD), "0.0", "1", kind)["mixed"]
+    py = _python_replay(frames, kind=kind)
+    assert [[t[0] for t in f["tracks"]] for f in js] == [[t[0] for t in f["tracks"]] for f in py]
     for a, b in zip(js, py, strict=True):
-        np.testing.assert_allclose(a["tracks"], b["tracks"])
+        np.testing.assert_allclose(a["tracks"], b["tracks"], atol=1e-9)
 
 
 @pytest.mark.skipif(node is None, reason="Node.js not installed")
@@ -173,3 +289,58 @@ def test_web_letterbox_matches_python(tmp_path: Path) -> None:
             if x2 - x1 >= 2 and y2 - y1 >= 2:
                 expected.append([x1, y1, x2, y2])
         np.testing.assert_allclose(expected, out["boxes"], atol=1e-6)
+
+
+@pytest.mark.skipif(node is None, reason="Node.js not installed")
+def test_web_line_counter_and_exports_match_python(tmp_path: Path) -> None:
+    lines_spec = [{"name": "door", "start": [100, 200], "end": [400, 200]}]
+    # Track 1 crosses downward (in) and stays >= 0.3s; track 2 jitters across for 0.1s and retreats.
+    steps = [
+        {"ts": 0.0, "tracks": [[1, 180, 80, 220, 180], [2, 280, 80, 320, 180]]},
+        {"ts": 0.1, "tracks": [[1, 180, 120, 220, 220], [2, 280, 110, 320, 210]]},
+        {"ts": 0.2, "tracks": [[1, 180, 130, 220, 230], [2, 280, 85, 320, 185]]},
+        {"ts": 0.45, "tracks": [[1, 180, 140, 220, 240], [2, 280, 80, 320, 180]]},
+    ]
+    lpath = tmp_path / "lines.json"
+    lpath.write_text(json.dumps({"lines": lines_spec, "hold_s": 0.3, "steps": steps}), encoding="utf-8")
+    js = _run_node("lines", str(lpath))
+
+    py_counter = LineCounter([CountingLine("door", (100, 200), (400, 200))], hold_s=0.3)
+    py_events = []
+    for step in steps:
+        tracks = [
+            Track(t[0], tuple(t[1:]), 0.9, 0, "person") for t in step["tracks"]
+        ]
+        py_events.append(py_counter.update(tracks, step["ts"]))
+    assert js["counts"] == py_counter.counts == {"door": {"in": 1, "out": 0}}
+    assert js["events"] == py_events
+
+    # MOTChallenge export parity with sinks.write_mot
+    recs = [
+        {
+            "frame_idx": 0,
+            "timestamp_s": 0.0,
+            "track_id": 1,
+            "class_id": 0,
+            "class_name": "person",
+            "confidence": 0.875,
+            "x1": 10.5,
+            "y1": 20.25,
+            "x2": 50.5,
+            "y2": 120.25,
+            "width": 40.0,
+            "height": 100.0,
+            "age": 1,
+            "hits": 1,
+            "recovered": False,
+        }
+    ]
+    epath = tmp_path / "exp.json"
+    epath.write_text(json.dumps({"records": recs}), encoding="utf-8")
+    js_exp = _run_node("exports", str(epath))
+    mot_file = tmp_path / "py_tracks.txt"
+    write_mot(recs, mot_file)
+    py_mot_vals = [float(x) for x in mot_file.read_text(encoding="utf-8").strip().split(",")]
+    js_mot_vals = [float(x) for x in js_exp["mot"].strip().split(",")]
+    np.testing.assert_allclose(js_mot_vals, py_mot_vals, atol=1e-9)
+    assert js_exp["csv"].startswith("frame_idx,timestamp_s,track_id,")

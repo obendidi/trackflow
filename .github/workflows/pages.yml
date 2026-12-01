@@ -5,6 +5,9 @@ on:
     branches: [main]
     paths:
       - "web/**"
+      - "rust/**"
+      - "Cargo.toml"
+      - "scripts/build_wasm.py"
       - "docs/**"
       - "mkdocs.yml"
       - "src/trackflow/**"
@@ -29,6 +32,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install Rust toolchain (wasm32)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Build Rust-WASM browser core
+        run: python3 scripts/build_wasm.py
       - name: Install uv
         uses: astral-sh/setup-uv@v5
       - name: Set up Python 3.12

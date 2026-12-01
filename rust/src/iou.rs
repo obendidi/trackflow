@@ -1,7 +1,9 @@
 //! Pairwise IoU, IoA, HMIoU, and OC-SORT fused soft-HMIoU kernels.
 
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
 
+#[cfg(feature = "python")]
 use crate::interop::{borrow_2d_f64, borrow_boxes_f64, empty_2d_f64, get_cache, np_max, np_min};
 
 #[inline(always)]
@@ -44,6 +46,7 @@ pub fn box_hmiou(a: &[f64; 4], b: &[f64; 4], iou: f64) -> f64 {
     iou * (0.75 + 0.25 * (v_inter / v_union))
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 pub fn compute_iou_matrix<'py>(
     py: Python<'py>,
@@ -105,6 +108,7 @@ pub fn compute_iou_matrix<'py>(
     Ok(out_arr.unbind())
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 pub fn compute_ioa_matrix<'py>(
     py: Python<'py>,
@@ -154,6 +158,7 @@ pub fn compute_ioa_matrix<'py>(
     Ok(out_arr.unbind())
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (boxes_a, boxes_b, iou = None))]
 pub fn compute_hmiou_matrix<'py>(
@@ -219,6 +224,7 @@ pub fn compute_hmiou_matrix<'py>(
     Ok(out_arr.unbind())
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 pub fn hm_soft_iou<'py>(
     py: Python<'py>,

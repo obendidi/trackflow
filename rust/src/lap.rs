@@ -1,9 +1,12 @@
 //! Exact Crouse (2016) / SciPy rectangular Jonker-Volgenant cost-limited LAP solver.
 
+#[cfg(feature = "python")]
 use pyo3::exceptions::PyValueError;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
 use std::cell::RefCell;
 
+#[cfg(feature = "python")]
 use crate::interop::{borrow_2d_f64, get_cache};
 
 struct Scratch {
@@ -240,6 +243,7 @@ pub fn assign_similarity(
     })
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 pub fn linear_assignment(
     py: Python<'_>,
