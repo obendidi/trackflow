@@ -26,8 +26,8 @@ trackflow run crowd.mp4 \
 | `-d, --device` | `auto` *(or `tensorrt` in tensorrt package)* | ONNX: `auto`, `cpu`, `cuda`, `coreml`, `tensorrt`. Transformers: `auto`, `cpu`, `cuda`, `mps` |
 | `--threshold` | `0.45` | High-confidence tracking threshold (`0.0–1.0`) |
 | `-c, --classes` | `person` | Comma-separated class names, or `all` |
-| `--reid` | `none` | Person Re-ID encoder for BoT-SORT, BoostTrack, or NLTrack and `--reid-merge`: `none`, `osnet`, `color` |
-| `--reid-merge / --no-reid-merge` | `--no-reid-merge` | Re-link people who leave the frame and return later (requires `--reid osnet`) |
+| `--reid` | `none` | Person Re-ID encoder for BoT-SORT, BoostTrack, or NLTrack and `--reid-merge`: `none`, `vit-tiny`, `osnet`, `color` |
+| `--reid-merge / --no-reid-merge` | `--no-reid-merge` | Re-link people who leave the frame and return later (requires `--reid vit-tiny` or `--reid osnet`) |
 | `-q, --query` | `None` | Natural-language query to highlight matching tracks live |
 | `--vlm` | `clip` when `--query` is set, else `none` | Vision-language model: `none`, `clip`, `siglip`, `siglip2`, `embeddinggemma` |
 | `--query-threshold` | Per-VLM default | Override cosine similarity cutoff for `--query` matches |

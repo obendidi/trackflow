@@ -111,7 +111,7 @@ def run(
         str,
         typer.Option(
             "--reid",
-            help="Person Re-ID model for BoT-SORT, BoostTrack, or NLTrack appearance and --reid-merge: none, osnet, color.",
+            help="Person Re-ID model for BoT-SORT, BoostTrack, or NLTrack appearance and --reid-merge: none, vit-tiny, osnet, color.",
         ),
     ] = "none",
     vlm: Annotated[
@@ -127,7 +127,7 @@ def run(
         bool,
         typer.Option(
             "--reid-merge/--no-reid-merge",
-            help="Give a person who leaves and comes back their earlier ID (needs --reid osnet). "
+            help="Give a person who leaves and comes back their earlier ID (needs --reid vit-tiny or osnet). "
             "Off by default: look-alikes are left unmerged, but mistakes are still possible.",
         ),
     ] = False,
@@ -783,7 +783,7 @@ def multi(
         str | None, typer.Option("--device", "-d", help="Device: auto, cpu, coreml, cuda, tensorrt.")
     ] = None,
     reid: Annotated[
-        str | None, typer.Option("--reid", help="Cross-camera person Re-ID: none, osnet, color.")
+        str | None, typer.Option("--reid", help="Cross-camera person Re-ID: none, vit-tiny, osnet, color.")
     ] = None,
     vlm: Annotated[
         str | None, typer.Option("--vlm", help="Optional VLM for natural-language track search.")

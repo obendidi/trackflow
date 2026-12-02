@@ -291,7 +291,7 @@ def test_export_search_prompts_writes_sam3_compatible_manifest(tmp_path: Path) -
 
 
 def test_new_apache2_presets_are_pinned_and_rfdetr_normalizes() -> None:
-    from trackflow.models import MODEL_REGISTRY, VLM_REGISTRY
+    from trackflow.models import MODEL_REGISTRY, REID_REGISTRY, VLM_REGISTRY
 
     for name in ("dfine-s", "dfine-m", "dfine-s-person", "dfine-s-crowd"):
         spec = MODEL_REGISTRY[name]
@@ -299,6 +299,10 @@ def test_new_apache2_presets_are_pinned_and_rfdetr_normalizes() -> None:
         assert spec.revision and len(spec.revision) == 40
     for name in ("rfdetr-nano", "rfdetr-small", "rfdetr-medium", "rfdetr-base"):
         assert MODEL_REGISTRY[name].normalize is True
+    vit_reid = REID_REGISTRY["vit-tiny"]
+    assert vit_reid.license == "Apache-2.0"
+    assert vit_reid.revision and len(vit_reid.revision) == 40
+    assert vit_reid.filename == "onnx/model_fp16.onnx"
     sig2 = VLM_REGISTRY["siglip2"]
     assert sig2.license == "Apache-2.0"
     assert sig2.revision and len(sig2.revision) == 40
@@ -371,3 +375,55 @@ def test_osnet_coreml_uses_static_padded_batches_and_mps_falls_back_to_cpu(
             assert all(shape == (bs, 3, 256, 128) for _, shape, _ in ep_calls)
             if n % bs != 0:
                 assert ep_calls[-1][2] is True
+
+
+def test_vit_tiny_static_batch_input_pads_on_cpu_and_casts_fp16_output(
+    monkeypatch, tmp_path: Path
+) -> None:
+    calls: list[tuple[tuple[int, ...], bool]] = []
+
+    class _StaticInput:
+        name = "images"
+        shape = [8, 3, 256, 128]
+
+    class _StaticFp16Sess:
+        def get_inputs(self) -> list[_StaticInput]:
+            return [_StaticInput()]
+
+        def run(self, _outputs, feeds):
+            batch = feeds["images"]
+            assert batch.shape == (8, 3, 256, 128)
+            has_zero_tail = bool(np.all(batch[-1] == 0.0))
+            calls.append((tuple(batch.shape), has_zero_tail))
+            # Simulate float16 output tensor like onnx/model_fp16.onnx
+            return [batch.mean(axis=(2, 3)).astype(np.float16)]
+
+    seen: list[str] = []
+
+    def fake_resolve(backend: str = "osnet", **_kw) -> Path:
+        seen.append(backend)
+        return tmp_path / f"{backend}.onnx"
+
+    monkeypatch.setattr(reid, "resolve_reid_model", fake_resolve)
+    monkeypatch.setattr(
+        reid, "create_onnx_session", lambda *_a, **_kw: (_StaticFp16Sess(), "CPUExecutionProvider")
+    )
+
+    emb = ReidEmbedder(backend="vit-tiny", device="cpu")
+    assert seen == ["vit-tiny"]
+    assert emb._static_batch == 8
+
+    rng = np.random.default_rng(11)
+    crops: list[np.ndarray | None] = [
+        rng.integers(0, 255, (64, 32, 3), dtype=np.uint8),
+        None,
+        rng.integers(0, 255, (48, 24, 3), dtype=np.uint8),
+    ]
+    out = emb.encode_images(crops)
+    assert out[1] is None
+    assert len(calls) == 1 and calls[0] == ((8, 3, 256, 128), True)
+    for idx in (0, 2):
+        vec = out[idx]
+        assert vec is not None
+        assert vec.dtype == np.float32
+        assert abs(float(np.linalg.norm(vec)) - 1.0) < 1e-5
