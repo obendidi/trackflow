@@ -164,6 +164,15 @@ def run(
             help="Post-processing mode: off, offline, or stream (bounded-RAM sliding window for live runs).",
         ),
     ] = None,
+    static_crowd_gate: Annotated[
+        str,
+        typer.Option(
+            "--static-crowd-gate",
+            help="With --postprocess, drop seated spectators behind moving players: off, auto "
+            "(only when a scene splits into moving players and a static crowd), or on "
+            "(sports clips with sparse or cropped stands).",
+        ),
+    ] = "off",
     cmc: Annotated[
         bool,
         typer.Option(
@@ -300,6 +309,7 @@ def run(
             mask_fallback_config=mf_cfg,
             postprocess=postprocess,
             postprocess_mode=postprocess_mode,  # type: ignore[arg-type]
+            static_crowd_gate=static_crowd_gate,  # type: ignore[arg-type]
             query=query,
             query_threshold=query_threshold,
             anonymize=anonymize,  # type: ignore[arg-type]

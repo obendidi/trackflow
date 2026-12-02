@@ -501,6 +501,7 @@ class TrackflowPipeline:
         reid_merge: bool = False,
         postprocess: bool = False,
         postprocess_mode: Literal["off", "offline", "stream"] | None = None,
+        static_crowd_gate: Literal["off", "auto", "on"] = "off",
         query: str | None = None,
         query_threshold: float | None = None,
         anonymize: AnonymizeMode = "none",
@@ -607,6 +608,16 @@ class TrackflowPipeline:
                 raise ValueError("Cannot pass postprocess=True with postprocess_mode='off'.")
             self.postprocess_mode = pm  # type: ignore[assignment]
         self.postprocess = self.postprocess_mode == "offline"
+        gate = str(static_crowd_gate).strip().lower()
+        if gate not in ("off", "auto", "on"):
+            raise ValueError(
+                f"Unknown static_crowd_gate {static_crowd_gate!r}. Choose 'off', 'auto', or 'on'."
+            )
+        if gate != "off" and not self.postprocess:
+            raise ValueError(
+                "--static-crowd-gate needs offline post-processing; add --postprocess."
+            )
+        self.static_crowd_gate: Literal["off", "auto", "on"] = gate  # type: ignore[assignment]
         if self.query and self.vlm_backend == "none":
             raise ValueError(
                 "A text query needs a vision-language model. Choose clip, siglip, siglip2 or embeddinggemma."
@@ -874,6 +885,7 @@ class TrackflowPipeline:
             frame_stride=stride,
             allow_long_reid_merge=self.reid_merge,
             min_exit_gap_frames=min_exit_gap,
+            suppress_static_background=self.static_crowd_gate,
         )
         final_records = pp_res.records
 

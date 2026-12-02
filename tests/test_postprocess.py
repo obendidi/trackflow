@@ -811,6 +811,61 @@ def test_cli_postprocess_flag(tmp_path: Path, monkeypatch) -> None:
     assert summary["postprocessed"] is True
 
 
+def test_pipeline_static_crowd_gate_validation() -> None:
+    class _Det:
+        active_provider = "MockCPU"
+
+        def detect(self, frame_bgr):
+            _ = frame_bgr
+            return []
+
+    with pytest.raises(ValueError, match="Unknown static_crowd_gate"):
+        TrackflowPipeline(model="mock", detector=_Det(), postprocess=True, static_crowd_gate="always")
+    with pytest.raises(ValueError, match="add --postprocess"):
+        TrackflowPipeline(model="mock", detector=_Det(), static_crowd_gate="auto")
+    with pytest.raises(ValueError, match="add --postprocess"):
+        TrackflowPipeline(
+            model="mock", detector=_Det(), postprocess_mode="stream", static_crowd_gate="on"
+        )
+
+
+def test_cli_static_crowd_gate_reaches_postprocess(tmp_path: Path, monkeypatch) -> None:
+    src = _write_image_seq(tmp_path / "gate_seq", 8)
+
+    class _Det:
+        active_provider = "MockCPU"
+
+        def detect(self, frame_bgr):
+            _ = frame_bgr
+            return [Detection((20, 40, 80, 180), 0.9, 0, "person")]
+
+    monkeypatch.setattr("trackflow.pipeline.create_detector", lambda **_kw: _Det())
+    seen: list[str | None] = []
+    real_postprocess = pipeline_mod.postprocess_records
+
+    def _spy(*args, **kwargs):
+        seen.append(kwargs.get("suppress_static_background"))
+        return real_postprocess(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline_mod, "postprocess_records", _spy)
+    runner = CliRunner()
+    res = runner.invoke(
+        app,
+        [
+            "run", str(src), "--postprocess", "--static-crowd-gate", "auto",
+            "--no-video", "--export", "jsonl", "-o", str(tmp_path / "gate_out"),
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert seen == ["auto"]
+
+    res = runner.invoke(
+        app, ["run", str(src), "--static-crowd-gate", "on", "--no-video", "-o", str(tmp_path / "x")]
+    )
+    # Usage error from the pipeline's ValueError (message checked in the validation test).
+    assert res.exit_code == 2, res.output
+
+
 def _make_record(frame_idx: int, tid: int, x1: float, y1: float, x2: float, y2: float, conf: float) -> dict:
     return {
         "frame_idx": frame_idx,
