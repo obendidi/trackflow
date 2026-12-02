@@ -862,8 +862,8 @@ def test_cli_static_crowd_gate_reaches_postprocess(tmp_path: Path, monkeypatch) 
     res = runner.invoke(
         app, ["run", str(src), "--static-crowd-gate", "on", "--no-video", "-o", str(tmp_path / "x")]
     )
-    assert res.exit_code != 0
-    assert "--postprocess" in res.output
+    # Usage error from the pipeline's ValueError (message checked in the validation test).
+    assert res.exit_code == 2, res.output
 
 
 def _make_record(frame_idx: int, tid: int, x1: float, y1: float, x2: float, y2: float, conf: float) -> dict:
