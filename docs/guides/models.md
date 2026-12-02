@@ -6,7 +6,7 @@ Run `trackflow models` (or `trackflow models --json` for scripts) to inspect eve
 
 ## Built-in object detectors
 
-All built-in detectors except `dfine-s-person` and `dfine-s-crowd` output the 80 COCO classes (`person`, `car`, `truck`, `bicycle`, `backpack`, etc.). Those two detect only people.
+All built-in detectors except `dfine-s-person`, `dfine-s-crowd`, `dfine-s-amodal`, and `dfine-m-amodal` output the 80 COCO classes (`person`, `car`, `truck`, `bicycle`, `backpack`, etc.). Those four detect only people.
 
 | Preset | Architecture & input size | Size (FP32) | Backend | License | Notes |
 | :--- | :--- | ---: | :--- | :--- | :--- |
@@ -16,6 +16,8 @@ All built-in detectors except `dfine-s-person` and `dfine-s-crowd` output the 80
 | `dfine-m` | D-FINE Medium (640×640) | 78.6 MB | ONNX | Apache-2.0 | `46.5` MOT17 HOTA with ByteTrack |
 | `dfine-s-person` | D-FINE Small, person only (640×960) | 43.2 MB | ONNX | Apache-2.0 | Crowds and occlusion; `48.3` MOT17 and `35.7` MOT20 HOTA with ByteTrack. Trained on Open Images and COCO only (no CrowdHuman) |
 | `dfine-s-crowd` | D-FINE Small, person only (640×960) | 43.2 MB | ONNX | Apache-2.0 | Dense crowds; `42.2` MOT20 HOTA with ByteTrack, but `27.0` on SportsMOT because it also detects spectators. Also trained on Open Images crowd photos labelled by `dfine-s-person` (no CrowdHuman) |
+| `dfine-s-amodal` | D-FINE Small, amodal person only (640×960) | 43.2 MB | ONNX | Apache-2.0 | Fast amodal full-body crowd detector (`49.9` MOT17 ByteTrack HOTA; `54.25` 81-video mean HOTA with `nltrack --reid vit-tiny --postprocess` at `--threshold 0.55`; `45.9` FPS CoreML FP32 / `60.2` FPS FP16). FP32/FP16 only; COCO + Open Images only (no CrowdHuman or Objects365) |
+| `dfine-m-amodal` | D-FINE Medium, amodal person only (640×960) | 80.8 MB | ONNX | Apache-2.0 | High-accuracy amodal full-body crowd detector (`51.2` MOT17 ByteTrack HOTA; `54.76` `auto` / `55.22` `on` 81-video mean HOTA with `nltrack --reid vit-tiny --postprocess` at `--threshold 0.55`; `29.6` FPS CoreML FP32 / `36.2` FPS FP16). FP32/FP16 only; COCO + Open Images only (no CrowdHuman or Objects365) |
 | `rfdetr-nano` | RF-DETR Nano (384×384) | 108.1 MB | ONNX | Apache-2.0 + Objects365 pretraining | Fast on Apple Silicon and WebGPU; stays FP32 on TensorRT |
 | `rfdetr-small` | RF-DETR Small (512×512) | 114.7 MB | ONNX | Apache-2.0 + Objects365 pretraining | Stays FP32 on TensorRT |
 | `rfdetr-base` | RF-DETR Base (560×560) | 107.8 MB | ONNX | Apache-2.0 + Objects365 pretraining | Uses CoreML `NeuralNetwork` format on macOS; stays FP32 on TensorRT |

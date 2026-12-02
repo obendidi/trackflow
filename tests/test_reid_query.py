@@ -291,12 +291,21 @@ def test_export_search_prompts_writes_sam3_compatible_manifest(tmp_path: Path) -
 
 
 def test_new_apache2_presets_are_pinned_and_rfdetr_normalizes() -> None:
-    from trackflow.models import MODEL_REGISTRY, REID_REGISTRY, VLM_REGISTRY
+    from trackflow.models import (
+        MODEL_REGISTRY,
+        REID_REGISTRY,
+        VLM_REGISTRY,
+        resolve_detector_artifacts,
+    )
 
-    for name in ("dfine-s", "dfine-m", "dfine-s-person", "dfine-s-crowd"):
+    for name in ("dfine-s", "dfine-m", "dfine-s-person", "dfine-s-crowd", "dfine-s-amodal", "dfine-m-amodal"):
         spec = MODEL_REGISTRY[name]
         assert spec.license == "Apache-2.0"
         assert spec.revision and len(spec.revision) == 40
+    for name in ("dfine-s-amodal", "dfine-m-amodal"):
+        assert MODEL_REGISTRY[name].precisions == ("fp32", "fp16")
+        with pytest.raises(ValueError, match="available only in fp32, fp16"):
+            resolve_detector_artifacts(name, precision="int8")
     for name in ("rfdetr-nano", "rfdetr-small", "rfdetr-medium", "rfdetr-base"):
         assert MODEL_REGISTRY[name].normalize is True
     vit_reid = REID_REGISTRY["vit-tiny"]

@@ -259,14 +259,18 @@ Weights download automatically from Hugging Face on first use. `trackflow models
 | `dfine-m` | D-FINE Medium (640×640) | ~79 MB | Apache-2.0 | |
 | `dfine-s-person` | D-FINE Small, person only (640×960) | ~43 MB | Apache-2.0 | Crowds and occlusion; detects only people |
 | `dfine-s-crowd` | D-FINE Small, person only (640×960) | ~43 MB | Apache-2.0 | Dense crowds; also detects sports spectators |
+| `dfine-s-amodal` | D-FINE Small, amodal person only (640×960) | ~43 MB | Apache-2.0 | Fast full-body amodal crowds (FP32/FP16; recommended `--threshold 0.55`) |
+| `dfine-m-amodal` | D-FINE Medium, amodal person only (640×960) | ~81 MB | Apache-2.0 | Highest-accuracy commercial-safe amodal crowds (FP32/FP16; recommended `--threshold 0.55`) |
 | `yolo26n` … `yolo26x` | YOLO26 Nano to XLarge (640×640) | 10–223 MB | **AGPL-3.0** | Commercial use needs an Ultralytics license |
 | `deimv2-atto` | DEIMv2 Atto (320×320) | ~2 MB | **Non-commercial** | Tiny edge model, FP32 only |
 | `deimv2-s` | DEIMv2 Small, DINOv3 backbone (640×640) | ~41 MB | **Non-commercial** + DINOv3 | FP32 only |
 
-Most presets also have `--precision fp16` and `int8` variants. Trackflow itself is Apache-2.0, but each model's weights carry their own license, so check the table before shipping a product. The `rfdetr-*` weights are Apache-2.0, but Roboflow pretrained them on Objects365, whose terms limit the dataset to academic use, so check those terms for commercial use. `rtdetr-v2-r18` and the `dfine-*` presets were trained without Objects365. With ByteTrack on the MOT17 split used for the [tracker scores](#trackers):
+Most presets also have `--precision fp16` and `int8` variants (`dfine-s-amodal` and `dfine-m-amodal` ship `fp32` and `fp16`). Trackflow itself is Apache-2.0, but each model's weights carry their own license, so check the table before shipping a product. The `rfdetr-*` weights are Apache-2.0, but Roboflow pretrained them on Objects365, whose terms limit the dataset to academic use, so check those terms for commercial use. `rtdetr-v2-r18` and the `dfine-*` presets were trained without Objects365. With ByteTrack on the MOT17 split used for the [tracker scores](#trackers):
 
 | Preset | HOTA | IDF1 | MOTA |
 | :--- | ---: | ---: | ---: |
+| `dfine-m-amodal` | **51.2** | **61.6** | **44.2** |
+| `dfine-s-amodal` | 49.9 | 59.3 | 42.3 |
 | `dfine-s-crowd` | 48.7 | 57.6 | 40.1 |
 | `dfine-s-person` | 48.3 | 57.2 | 41.8 |
 | `dfine-m` | 46.5 | 55.1 | 39.2 |
@@ -276,7 +280,7 @@ Most presets also have `--precision fp16` and `int8` variants. Trackflow itself 
 | `yolo26n` | 37.4 | 41.4 | 27.9 |
 | `rfdetr-nano` | 36.5 | 40.5 | 28.2 |
 
-`dfine-s-person` runs at `41.4` FPS on M4 Pro CoreML with ByteTrack (vs `10.0` for `rtdetr-v2-r18`). It detects only people and was fine-tuned for crowds on commercially usable data (Open Images and COCO, no CrowdHuman), so the gap is largest on dense scenes: `35.7` vs `23.5` HOTA on MOT20 with ByteTrack. On sports footage it also detects spectators, which hurts SportsMOT scores (`35.4` vs `42.0` HOTA). `dfine-s-crowd` goes further in the same direction: `42.2` HOTA on MOT20 (vs `35.7` for `dfine-s-person`) but `27.0` on SportsMOT, so use it only for crowd footage. Test on footage like yours before switching.
+`dfine-s-person` runs at `41.4` FPS on M4 Pro CoreML with ByteTrack (vs `10.0` for `rtdetr-v2-r18`). It detects only people and was fine-tuned for crowds on commercially usable data (Open Images and COCO, no CrowdHuman), so the gap is largest on dense scenes: `35.7` vs `23.5` HOTA on MOT20 with ByteTrack. On sports footage it also detects spectators, which hurts SportsMOT scores (`35.4` vs `42.0` HOTA). `dfine-s-crowd` goes further in the same direction: `42.2` HOTA on MOT20 (vs `35.7` for `dfine-s-person`) but `27.0` on SportsMOT, so use it only for crowd footage. `dfine-s-amodal` (`45.9` FPS CoreML FP32 / `60.2` FPS FP16) and `dfine-m-amodal` (`29.6` / `36.2` FPS) predict full head-to-foot amodal boxes for occluded people (trained strictly on COCO 2017 and Open Images, zero CrowdHuman or Objects365). Paired with `nltrack --reid vit-tiny --postprocess` (`--threshold 0.55`) and the `--postprocess` static spectator gate (`auto` / `on` for sports), they form a 100% Apache-2.0 stack reaching `54.25` / `54.65` (`dfine-s-amodal`) and `54.76` / `55.22` (`dfine-m-amodal`) mean HOTA across all 81 official validation videos (vs `45.0` for `rtdetr-v2-r18`). Test on footage like yours before switching.
 
 You aren't limited to presets. `-m` also takes any compatible ONNX repo on Hugging Face (`owner/repo`), a local `.onnx` file, or, with the extra installed, any Transformers object-detection checkpoint as `hf:owner/repo`:
 

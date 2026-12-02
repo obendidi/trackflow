@@ -34,9 +34,12 @@ class ModelSpec:
     # when FP16 activations overflow and drop recall (e.g. DINOv2 backbones in RF-DETR).
     trt_fp16: bool = True
     letterbox: bool = False  # keep the aspect ratio and pad with gray, as YOLO is trained
+    available_precisions: tuple[Precision, ...] | None = None
 
     @property
     def precisions(self) -> tuple[Precision, ...]:
+        if self.available_precisions is not None:
+            return self.available_precisions
         if self.onnx_file:
             return ("fp32",)
         if self.backend == "transformers":
@@ -134,6 +137,28 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         default_input_size=(640, 960),
         description="Person-only D-FINE-S for dense crowds; also detects sports spectators (no CrowdHuman).",
         revision="985ea6c2c3aa403232e847c949d2e9992b6ee6ba",
+    ),
+    "dfine-s-amodal": ModelSpec(
+        name="dfine-s-amodal",
+        repo_id="obendidi/dfine-s-amodal-crowd-ONNX",
+        architecture="D-FINE Small, amodal person only",
+        license="Apache-2.0",
+        approx_size_mb=43.2,
+        default_input_size=(640, 960),
+        description="Fast amodal full-body D-FINE-S for dense crowds (COCO + Open Images only; recommended --threshold 0.55).",
+        revision="bea7c4f86e74ea847fce9027abb4aea81a5a75e1",
+        available_precisions=("fp32", "fp16"),
+    ),
+    "dfine-m-amodal": ModelSpec(
+        name="dfine-m-amodal",
+        repo_id="obendidi/dfine-m-amodal-crowd-ONNX",
+        architecture="D-FINE Medium, amodal person only",
+        license="Apache-2.0",
+        approx_size_mb=80.8,
+        default_input_size=(640, 960),
+        description="High-accuracy amodal full-body D-FINE-M for dense crowds (COCO + Open Images only; recommended --threshold 0.55).",
+        revision="ff11394b5001b66ad2686b272177c664489af7f6",
+        available_precisions=("fp32", "fp16"),
     ),
     "rtdetr-v2-r18": ModelSpec(
         name="rtdetr-v2-r18",
@@ -456,6 +481,9 @@ def resolve_detector_artifacts(
         if precision != "fp32":
             raise ValueError(f"{model} is available only in fp32.")
         return Path(hf_hub_download(repo_id, spec.onnx_file, **kwargs)), None, None
+    if spec and precision not in spec.precisions:
+        allowed = ", ".join(spec.precisions)
+        raise ValueError(f"{model} is available only in {allowed} (requested {precision!r}).")
     onnx_filename = PRECISION_TO_FILENAME[precision]
     onnx_path = Path(hf_hub_download(repo_id=repo_id, filename=onnx_filename, **kwargs))
 
