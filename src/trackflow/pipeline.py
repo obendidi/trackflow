@@ -575,7 +575,7 @@ class TrackflowPipeline:
             # now only a vision-language model for --query / search, never an identity model.
             warnings.warn(
                 f"--reid {reid} is now `--vlm {reid}` (text queries & search only). Use "
-                "`--reid osnet` for person re-identification.",
+                "`--reid vit-tiny` (or `--reid osnet`) for person re-identification.",
                 stacklevel=2,
             )
             vlm = vlm if vlm not in (None, "none") else reid  # type: ignore[assignment]
@@ -583,7 +583,7 @@ class TrackflowPipeline:
         if vlm is None:
             vlm = "clip" if self.query else "none"
         if reid_merge and reid == "none" and reid_embedder is None:
-            raise ValueError("--reid-merge needs a person Re-ID model: add `--reid osnet`.")
+            raise ValueError("--reid-merge needs a person Re-ID model: add `--reid vit-tiny` (or `--reid osnet`).")
 
         self.reid_backend: ReidBackend = reid_embedder.backend if reid_embedder else reid
         self.vlm_backend: VlmBackend = vlm_embedder.backend if vlm_embedder else vlm

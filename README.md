@@ -135,7 +135,9 @@ Every tracker below receives the exact same detections from Trackflow's default 
 
 | Tracker | DanceTrack (25) | SportsMOT (45) | MOT17 (7) | MOT20 (4) | Mean HOTA | Total ID switches | Tracker FPS | End-to-End FPS |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`nltrack --reid osnet --postprocess`** *(offline)* | **47.5** | **52.5** | **50.8** | **27.9** | **44.7** | **4,293** | 229 | 8.1\* |
+| **`nltrack --reid vit-tiny --postprocess`** *(offline, Apache-2.0)* | **47.8** | **53.8** | 50.6 | 27.8 | **45.0** | **4,132** | — | — |
+| **`nltrack --reid osnet --postprocess`** *(offline)* | 47.5 | 52.5 | **50.8** | **27.9** | 44.7 | 4,293 | 229 | 8.1\* |
+| **`nltrack --reid vit-tiny`** *(Apache-2.0)* | 47.1 | 50.8 | 48.7 | 26.5 | 43.3 | 5,238 | — | — |
 | **`nltrack --reid osnet`** | 47.1 | 50.2 | 48.1 | 26.1 | 42.9 | 5,193 | 228 | 8.1 |
 | **`botsort --reid osnet --postprocess`** *(offline)* | 42.3 | 50.2 | 49.7 | 25.7 | 42.0 | 4,760 | 247 | 8.2\* |
 | **`nltrack`** *(no Re-ID)* | 39.0 | 45.6 | 47.3 | 26.3 | 39.6 | 6,209 | 246 | 9.7 |
@@ -288,7 +290,8 @@ Re-ID, text-search, and optional mask fallback models:
 
 | Flag | Model | Size | License | Used for |
 | :--- | :--- | ---: | :--- | :--- |
-| `--reid osnet` | OSNet-AIN x1.0 person Re-ID | ~9 MB | MIT code; weights trained on MSMT17 (check dataset terms for commercial use) | BoT-SORT, BoostTrack, and NLTrack appearance, and `--reid-merge` |
+| `--reid vit-tiny` | ViT-Tiny person Re-ID (FP16, CC-BY/PD data) | ~11 MB | Apache-2.0 | Recommended commercial-safe Re-ID for BoT-SORT, BoostTrack, NLTrack, and `--reid-merge` |
+| `--reid osnet` | OSNet-AIN x1.0 person Re-ID | ~9 MB | MIT code; weights trained on MSMT17 (check dataset terms for commercial use) | Legacy Re-ID option for BoT-SORT, BoostTrack, NLTrack, and `--reid-merge` |
 | `--vlm clip` | CLIP ViT-B/32 (INT8) | ~153 MB | MIT | Default for `--query` and `search` |
 | `--vlm siglip` | SigLIP Base (INT8) | ~205 MB | Apache-2.0 | Better on fine clothing/attribute queries |
 | `--vlm siglip2` | SigLIP 2 Base (INT8) | ~378 MB | Apache-2.0 | Strongest pure-ONNX search (no PyTorch) |

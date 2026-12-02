@@ -259,6 +259,16 @@ class ReidModelSpec:
 # and opt-in cross-exit merges. (CLIP/SigLIP can't do this: on vtest.avi different people scored
 # 0.83 cosine on average vs 0.86 for the same person.)
 REID_REGISTRY: dict[str, ReidModelSpec] = {
+    "vit-tiny": ReidModelSpec(
+        name="vit-tiny",
+        repo_id="obendidi/reid-vit-tiny-ONNX",
+        filename="onnx/model_fp16.onnx",
+        revision="a8b6bfced2ddd201134ef5b5ce43e74eac997dec",
+        license="Apache-2.0",
+        approx_size_mb=11.4,
+        input_hw=(256, 128),
+        description="Commercial-safe ViT-Tiny person Re-ID (FP16, static B=8, CC-BY/PD data), 512-d embeddings.",
+    ),
     "osnet": ReidModelSpec(
         name="osnet",
         repo_id="mprib/osnet-ain-x1-0-msmt17-onnx",

@@ -48,7 +48,8 @@ Two runtime rules apply automatically:
 
 | Flag | Model | Size | License | Purpose |
 | :--- | :--- | ---: | :--- | :--- |
-| `--reid osnet` | OSNet-AIN x1.0 (`mprib/osnet-ain-x1-0-msmt17-onnx`) | 8.7 MB | MIT code; MSMT17 weights (check dataset terms for commercial use) | BoT-SORT / BoostTrack appearance matching and `--reid-merge` |
+| `--reid vit-tiny` | ViT-Tiny person Re-ID FP16 (`obendidi/reid-vit-tiny-ONNX`) | 11.4 MB | Apache-2.0 | Recommended commercial-safe Re-ID (trained on CC-BY/PD data only; 38% faster than `osnet` on CoreML) for BoT-SORT / BoostTrack / NLTrack and `--reid-merge` |
+| `--reid osnet` | OSNet-AIN x1.0 (`mprib/osnet-ain-x1-0-msmt17-onnx`) | 8.7 MB | MIT code; MSMT17 weights (check dataset terms for commercial use) | Legacy Re-ID option for BoT-SORT / BoostTrack / NLTrack appearance matching and `--reid-merge` |
 | `--reid color` | HSV color histogram | 0 MB | Apache-2.0 (built-in) | Offline heuristic fallback with no download (weaker than `osnet`) |
 | `--vlm clip` | CLIP ViT-B/32 INT8 (`Xenova/clip-vit-base-patch32`) | 153 MB | MIT | Default for `--query` and `trackflow search` (fastest on CPU) |
 | `--vlm siglip` | SigLIP Base INT8 (`Xenova/siglip-base-patch16-224`) | 205 MB | Apache-2.0 | Stronger clothing/attribute retrieval than CLIP |

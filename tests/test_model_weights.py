@@ -68,3 +68,19 @@ def test_embeddinggemma_ranks_the_matching_crop_first():
     assert red_emb.shape == (768,)
     assert abs(float(np.linalg.norm(red_emb)) - 1) < 1e-3
     assert float(red_emb @ query) > float(blue_emb @ query)
+
+
+def test_vit_tiny_reid_produces_unit_vectors(crowd_frame):
+    from trackflow.reid import ReidEmbedder
+
+    emb = ReidEmbedder(backend="vit-tiny", device="cpu")
+    crop_a = crowd_frame[238:322, 640:684]
+    crop_b = crowd_frame[156:231, 499:531]
+    vecs = emb.encode_images([crop_a, crop_b, None])
+    assert vecs[2] is None
+    for v in (vecs[0], vecs[1]):
+        assert v is not None
+        assert v.shape == (512,)
+        assert v.dtype == np.float32
+        assert abs(float(np.linalg.norm(v)) - 1.0) < 1e-3
+    assert float(vecs[0] @ vecs[0]) > float(vecs[0] @ vecs[1])

@@ -2,7 +2,7 @@
 
 Two different kinds of embeddings live here and must not be mixed up:
 
-* :class:`ReidEmbedder` (``--reid osnet|color``) produces *identity* embeddings trained to tell
+* :class:`ReidEmbedder` (``--reid vit-tiny|osnet|color``) produces *identity* embeddings trained to tell
   people apart. Only these are used for BoT-SORT appearance matching and cross-exit merges.
 * :class:`VlmEmbedder` (``--vlm clip|siglip``) and :class:`EmbeddingGemmaEmbedder`
   (``--vlm embeddinggemma``) produce image/text-aligned embeddings. They are
@@ -32,7 +32,7 @@ from trackflow.models import (
 )
 from trackflow.types import Track, TrackCard
 
-ReidBackend = Literal["none", "color", "osnet"]
+ReidBackend = Literal["none", "color", "vit-tiny", "osnet"]
 VlmBackend = Literal["none", "clip", "siglip", "siglip2", "embeddinggemma"]
 # Default --query cut-off per model: text-image cosine scores sit on a different scale for each.
 QUERY_THRESHOLDS: dict[str, float] = {
@@ -96,7 +96,7 @@ def _color_spatial_embedding(crop_bgr: np.ndarray) -> np.ndarray:
 
 
 class ReidEmbedder:
-    """Person identity embeddings: OSNet-AIN (ONNX) or a weight-free HSV color descriptor."""
+    """Person identity embeddings: ONNX Re-ID preset (``vit-tiny``, ``osnet``) or HSV color."""
 
     def __init__(
         self,
@@ -105,27 +105,34 @@ class ReidEmbedder:
         device: str = "auto",
         cache_dir: str | Path | None = None,
     ) -> None:
-        if backend not in ("color", "osnet"):
-            raise ValueError(f"Unknown Re-ID backend '{backend}'. Choose 'osnet' or 'color'.")
+        valid_backends = ("color", *REID_REGISTRY)
+        if backend not in valid_backends:
+            choices = ", ".join(f"'{b}'" for b in valid_backends)
+            raise ValueError(f"Unknown Re-ID backend '{backend}'. Choose {choices}.")
         self.backend: ReidBackend = backend
         self._sess = None
         self._input_name = ""
         self._input_hw = (256, 128)
         self._static_batch: int | None = None
-        if backend == "osnet":
-            spec = REID_REGISTRY["osnet"]
+        if backend in REID_REGISTRY:
+            spec = REID_REGISTRY[backend]
             self._input_hw = spec.input_hw
-            # ONNX Runtime has no MPS provider; map mps to CPU. CoreML and TensorRT run with a
-            # fixed padded batch size in encode_images so the engine compiles only once.
+            # ONNX Runtime has no MPS provider; map mps to CPU. Static-batch graphs (e.g.
+            # vit-tiny B=8) pad on every EP; dynamic graphs pad on CoreML and TensorRT so the
+            # engine compiles only once.
             eff_dev = "cpu" if device.lower().strip() == "mps" else device
             self._sess, active_provider = create_onnx_session(
-                resolve_reid_model("osnet", cache_dir=cache_dir),
+                resolve_reid_model(backend, cache_dir=cache_dir),
                 device=eff_dev,
                 trt_fp16=True,
                 cache_dir=cache_dir,
             )
-            self._input_name = self._sess.get_inputs()[0].name
-            if active_provider in ("CoreMLExecutionProvider", "TensorrtExecutionProvider"):
+            inp0 = self._sess.get_inputs()[0]
+            self._input_name = inp0.name
+            shape0 = inp0.shape[0] if getattr(inp0, "shape", None) else None
+            if isinstance(shape0, int) and shape0 > 0:
+                self._static_batch = shape0
+            elif active_provider in ("CoreMLExecutionProvider", "TensorrtExecutionProvider"):
                 self._static_batch = _STATIC_OSNET_BATCH
 
     def _preprocess_batch(
@@ -466,7 +473,7 @@ class TrackCardIndex:
         crops_dir: Path | None = None,
     ) -> None:
         if reid_merge and reid is None:
-            raise ValueError("Cross-exit merging needs a person Re-ID embedder (--reid osnet).")
+            raise ValueError("Cross-exit merging needs a person Re-ID embedder (--reid vit-tiny or --reid osnet).")
         self.vlm = vlm
         self.reid = reid
         self.query = query.strip() if query else None
