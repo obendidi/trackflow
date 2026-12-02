@@ -809,3 +809,113 @@ def test_cli_postprocess_flag(tmp_path: Path, monkeypatch) -> None:
     assert res.exit_code == 0, res.output
     summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
     assert summary["postprocessed"] is True
+
+
+def _make_record(frame_idx: int, tid: int, x1: float, y1: float, x2: float, y2: float, conf: float) -> dict:
+    return {
+        "frame_idx": frame_idx,
+        "timestamp_s": round(frame_idx / 25.0, 4),
+        "track_id": tid,
+        "class_id": 0,
+        "class_name": "person",
+        "confidence": conf,
+        "x1": x1,
+        "y1": y1,
+        "x2": x2,
+        "y2": y2,
+        "width": x2 - x1,
+        "height": y2 - y1,
+        "age": frame_idx + 1,
+        "hits": frame_idx + 1,
+        "recovered": False,
+        "query_score": None,
+        "query_match": True,
+        "world_x": None,
+        "world_y": None,
+        "zone": None,
+    }
+
+
+def test_static_background_crowd_gate_suppresses_spectators_preserves_active() -> None:
+    """Bimodal scene: 6 fast foreground athletes + 36 static seated spectators in stands."""
+    W, H, T = 1280, 720, 60
+    recs: list[dict] = []
+    # 6 active foreground subjects (h=140px, speed ~160 px/s -> ~1.14 h/s, conf=0.85)
+    for f in range(T):
+        for i in range(6):
+            x = 120.0 + i * 160.0 + f * 6.4 * (1 if i % 2 == 0 else -1)
+            y = 380.0 + (i % 3) * 40.0
+            recs.append(_make_record(f, i + 1, x, y, x + 60.0, y + 140.0, 0.85))
+        # 36 static spectators packed in upper stands (h=42px, rigid zero motion, conf=0.58)
+        for j in range(36):
+            row, col = divmod(j, 12)
+            sx = 60.0 + col * 95.0
+            sy = 60.0 + row * 55.0
+            recs.append(_make_record(f, 100 + j, sx, sy, sx + 30.0, sy + 42.0, 0.58))
+
+    res_off = postprocess_records(recs, fps=25.0, frame_width=W, frame_height=H, suppress_static_background="off")
+    assert res_off.suppressed_static_tracks == 0
+    assert res_off.unique_tracks_after == 42
+
+    res_auto = postprocess_records(recs, fps=25.0, frame_width=W, frame_height=H, suppress_static_background="auto")
+    assert res_auto.suppressed_static_tracks == 36
+    assert res_auto.unique_tracks_after == 6
+
+
+def test_static_background_crowd_gate_auto_preserves_street_pedestrians() -> None:
+    """Street scene: slow walking pedestrians + a few stationary standing pedestrians must not trigger auto."""
+    W, H, T = 1280, 720, 60
+    recs: list[dict] = []
+    for f in range(T):
+        # 8 slow walking pedestrians (h=150px, ~0.40 h/s -> 60 px/s = 2.4 px/frame)
+        for i in range(8):
+            x = 150.0 + i * 110.0 + f * 2.4
+            y = 320.0
+            recs.append(_make_record(f, i + 1, x, y, x + 55.0, y + 150.0, 0.84))
+        # 12 stationary standing pedestrians (full-size or slightly smaller)
+        for j in range(12):
+            sx = 80.0 + j * 90.0
+            recs.append(_make_record(f, 50 + j, sx, 260.0, sx + 45.0, 260.0 + 115.0, 0.72))
+
+    res_auto = postprocess_records(recs, fps=25.0, frame_width=W, frame_height=H, suppress_static_background="auto")
+    assert res_auto.suppressed_static_tracks == 0
+    assert res_auto.unique_tracks_after == 20
+
+    # Explicit opt-in "on" mode suppresses smaller low-conf static background tracks when requested
+    small_recs = [r for r in recs if r["track_id"] < 50]
+    for f in range(T):
+        for i in range(6):
+            x = 120.0 + i * 160.0 + f * 6.4
+            small_recs.append(_make_record(f, 200 + i, x, 380.0, x + 60.0, 520.0, 0.86))
+        for j in range(5):
+            sx = 100.0 + j * 80.0
+            small_recs.append(_make_record(f, 300 + j, sx, 80.0, sx + 28.0, 120.0, 0.56))
+    res_on = postprocess_records(small_recs, fps=25.0, frame_width=W, frame_height=H, suppress_static_background="on")
+    assert res_on.suppressed_static_tracks >= 5
+
+
+def test_static_background_crowd_gate_validates_mode_and_isolates_classes() -> None:
+    """Invalid mode raises ValueError; non-person classes are evaluated independently of persons."""
+    import pytest
+
+    with pytest.raises(ValueError, match="Unknown suppress_static_background mode"):
+        postprocess_records([], fps=25.0, suppress_static_background="bogus")  # type: ignore[arg-type]
+
+    W, H, T = 1280, 720, 40
+    recs: list[dict] = []
+    for f in range(T):
+        for i in range(6):
+            x = 120.0 + i * 160.0 + f * 6.4
+            recs.append(_make_record(f, i + 1, x, 380.0, x + 60.0, 520.0, 0.86))
+        for j in range(5):
+            sx = 100.0 + j * 80.0
+            recs.append(_make_record(f, 300 + j, sx, 80.0, sx + 28.0, 120.0, 0.56))
+        bag = _make_record(f, 999, 600.0, 100.0, 628.0, 140.0, 0.55)
+        bag["class_id"] = 24
+        bag["class_name"] = "backpack"
+        recs.append(bag)
+
+    res_on = postprocess_records(recs, fps=25.0, frame_width=W, frame_height=H, suppress_static_background="on")
+    kept_classes = {(r["track_id"], r["class_name"]) for r in res_on.records}
+    assert any(cls == "backpack" for _, cls in kept_classes)
+    assert res_on.suppressed_static_tracks == 5
