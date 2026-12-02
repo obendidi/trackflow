@@ -351,6 +351,7 @@ def run_trackflow_tracker(
     pred_dir: Path,
     threshold: float = 0.45,
     postprocess: bool = False,
+    static_crowd_gate: str = "off",
 ) -> float:
     """Run a Trackflow tracker across sequences and return tracker-only FPS."""
     from trackflow.pipeline import _match_track_embeddings, _pack_postprocess_embeddings
@@ -456,6 +457,7 @@ def run_trackflow_tracker(
                 cmc_warps=cmc_warps if cmc_valid.any() else None,
                 cmc_valid=cmc_valid if cmc_valid.any() else None,
                 frame_stride=1,
+                suppress_static_background=static_crowd_gate,  # type: ignore[arg-type]
             )
             total_trk_s += time.perf_counter() - t0
             mot_rows = [
@@ -684,6 +686,12 @@ def main() -> None:
         action="store_true",
         help="apply Trackflow offline post-processing pass after tracking",
     )
+    parser.add_argument(
+        "--static-crowd-gate",
+        choices=["off", "auto", "on"],
+        default="off",
+        help="static background crowd/spectator suppression mode inside --postprocess",
+    )
     parser.add_argument("--json-out", type=Path, default=None, help="write raw JSON results here")
     args = parser.parse_args()
 
@@ -764,6 +772,7 @@ def main() -> None:
                             pred_dir,
                             threshold=args.threshold,
                             postprocess=args.postprocess,
+                            static_crowd_gate=args.static_crowd_gate,
                         )
                     metrics = eval_mot_predictions(
                         gt_dir, pred_dir, seqs, class_cfg, run_dir / "scores.json"

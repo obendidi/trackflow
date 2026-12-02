@@ -13,7 +13,7 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from scipy.ndimage import gaussian_filter1d
@@ -1434,6 +1434,7 @@ class PostprocessResult:
     splits: int
     elapsed_ms: float
     reid_merge_events: list[dict[str, Any]]
+    suppressed_static_tracks: int = 0
 
 
 def _cross_exit_reid_merge(
@@ -1581,6 +1582,296 @@ def _cross_exit_reid_merge(
     return merged, link_meta
 
 
+def _track_windowed_cmc_kinematics(
+    frames: np.ndarray,
+    boxes: np.ndarray,
+    W: np.ndarray,
+    W_inv: np.ndarray,
+    use_cmc: bool,
+    fps: float,
+    im_h: float,
+) -> tuple[float, float, float]:
+    """Compute drift-free CMC-compensated motion ``(d_h, d_bh, v_bh)``.
+
+    - ``d_h``: 90th-percentile world displacement over 1.5s windows, normalized by frame height.
+    - ``d_bh``: max of 1.5s windowed and full-track net world displacement, in track body heights.
+    - ``v_bh``: 75th-percentile 0.5s world speed in track body heights per second.
+    """
+    n = len(frames)
+    if n < 2:
+        return 0.0, 0.0, 0.0
+    cx = 0.5 * (boxes[:, 0] + boxes[:, 2])
+    cy = 0.5 * (boxes[:, 1] + boxes[:, 3])
+    hs = np.maximum(1.0, boxes[:, 3] - boxes[:, 1])
+    med_h = float(np.median(hs))
+
+    wx = np.zeros(n, dtype=np.float64)
+    wy = np.zeros(n, dtype=np.float64)
+    w_len = len(W)
+    for k in range(1, n):
+        f0 = int(frames[k - 1])
+        f1 = int(frames[k])
+        if use_cmc and f0 < w_len and f1 < w_len:
+            A = W[f1] @ W_inv[f0]
+            px = A[0, 0] * cx[k - 1] + A[0, 1] * cy[k - 1] + A[0, 2]
+            py = A[1, 0] * cx[k - 1] + A[1, 1] * cy[k - 1] + A[1, 2]
+        else:
+            px = cx[k - 1]
+            py = cy[k - 1]
+        wx[k] = wx[k - 1] + (cx[k] - px)
+        wy[k] = wy[k - 1] + (cy[k] - py)
+
+    fps_safe = max(float(fps), 1.0)
+    win_f = max(1, int(round(1.5 * fps_safe)))
+    j_idx = np.minimum(np.searchsorted(frames, frames + win_f), n - 1)
+    valid_w = frames[j_idx] > frames
+    if np.any(valid_w):
+        disp_w = np.hypot(wx[j_idx[valid_w]] - wx[valid_w], wy[j_idx[valid_w]] - wy[valid_w])
+        max_d_px = float(np.percentile(disp_w, 90))
+    else:
+        max_d_px = float(np.hypot(np.ptp(wx), np.ptp(wy)))
+
+    net_d_px = float(np.hypot(wx[-1] - wx[0], wy[-1] - wy[0]))
+    eff_bh = max(max_d_px, net_d_px) / max(med_h, 1.0)
+
+    win_s = max(1, int(round(0.5 * fps_safe)))
+    js = np.searchsorted(frames, frames + win_s)
+    valid_s = (js < n) & (frames[np.minimum(js, n - 1)] > frames)
+    if np.any(valid_s):
+        js_v = js[valid_s]
+        dt_s = (frames[js_v] - frames[valid_s]).astype(np.float64) / fps_safe
+        sp_bh = np.hypot(wx[js_v] - wx[valid_s], wy[js_v] - wy[valid_s]) / (max(med_h, 1.0) * dt_s)
+        v_bh = float(np.percentile(sp_bh, 75))
+    else:
+        dt_tot = max(1.0 / fps_safe, float(frames[-1] - frames[0]) / fps_safe)
+        v_bh = eff_bh / dt_tot
+
+    return max_d_px / max(im_h, 1.0), eff_bh, v_bh
+
+
+def _count_rigid_static_neighbors(
+    small_tracks: dict[int, tuple[np.ndarray, np.ndarray]],
+    fps: float,
+    im_w: float,
+    im_h: float,
+) -> dict[int, int]:
+    """Count co-occurring nearby same-scale tracks maintaining rigid pairwise separation.
+
+    Static crowds (e.g. seated stadium spectators) keep rigid neighbor spacing even when
+    2D affine CMC leaves projective parallax drift; independently walking pedestrians do not.
+    """
+    tids = list(small_tracks.keys())
+    rigid = dict.fromkeys(tids, 0)
+    if len(tids) < 2:
+        return rigid
+
+    min_ov = max(4, int(round(0.4 * max(float(fps), 1.0))))
+    meta: list[tuple[int, int, int, float, float, float, dict[int, tuple[float, float]]]] = []
+    for tid in tids:
+        fr, bx = small_tracks[tid]
+        if len(fr) < min_ov:
+            continue
+        cx = 0.5 * (bx[:, 0] + bx[:, 2])
+        cy = 0.5 * (bx[:, 1] + bx[:, 3])
+        hs = np.maximum(1.0, bx[:, 3] - bx[:, 1])
+        meta.append(
+            (
+                tid,
+                int(fr[0]),
+                int(fr[-1]),
+                float(np.median(cx)),
+                float(np.median(cy)),
+                float(np.median(hs)),
+                dict(zip(fr.tolist(), zip(cx.tolist(), cy.tolist(), strict=True), strict=True)),
+            )
+        )
+
+    # Sort by median x so we can break early once horizontal separation exceeds the local neighborhood
+    meta.sort(key=lambda m: m[3])
+    max_x_global = max(0.22 * im_w, 4.0 * max((m[5] for m in meta), default=0.0))
+    n = len(meta)
+    for i in range(n):
+        ti, s0, e0, mx0, my0, mh0, map0 = meta[i]
+        for j in range(i + 1, n):
+            tj, s1, e1, mx1, my1, mh1, map1 = meta[j]
+            if mx1 - mx0 > max_x_global:
+                break
+            if min(e0, e1) - max(s0, s1) + 1 < min_ov:
+                continue
+            if not (0.55 * mh0 <= mh1 <= 1.80 * mh0):
+                continue
+            mean_h = 0.5 * (mh0 + mh1)
+            if abs(mx0 - mx1) > max(4.0 * mean_h, 0.22 * im_w) or abs(my0 - my1) > max(
+                2.5 * mean_h, 0.14 * im_h
+            ):
+                continue
+            common = sorted(map0.keys() & map1.keys())
+            if len(common) < min_ov:
+                continue
+            step = max(1, len(common) // 12)
+            pts = common[::step]
+            if pts[-1] != common[-1]:
+                pts.append(common[-1])
+            dxs = [map0[f][0] - map1[f][0] for f in pts]
+            dys = [map0[f][1] - map1[f][1] for f in pts]
+            if float(np.hypot(max(dxs) - min(dxs), max(dys) - min(dys))) < 0.35 * mean_h:
+                rigid[ti] += 1
+                rigid[tj] += 1
+    return rigid
+
+
+def _suppress_static_background_crowd(
+    out: np.ndarray,
+    src_idx: np.ndarray,
+    W: np.ndarray,
+    W_inv: np.ndarray,
+    use_cmc: bool,
+    fps: float,
+    num_frames: int,
+    frame_width: int | None,
+    frame_height: int | None,
+    mode: Literal["off", "auto", "on"],
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Suppress permanently static background spectator crowds while preserving pedestrians.
+
+    - ``"off"``: disabled (returns inputs unchanged).
+    - ``"auto"``: activates only when a scene exhibits a clear bimodal separation between a
+      fast-moving high-confidence foreground cohort and a dense simultaneous rigid background
+      crowd (e.g. athletes on a court vs. seated spectators in stadium stands).
+    - ``"on"``: explicit opt-in active-subject mode suppressing smaller static background tracks
+      whenever an active foreground cohort is present.
+    """
+    if mode not in ("off", "auto", "on"):
+        raise ValueError(
+            f"Unknown suppress_static_background mode: {mode!r}. Expected 'off', 'auto', or 'on'."
+        )
+    if mode == "off" or len(out) == 0:
+        return out, src_idx, 0
+
+    im_w = float(frame_width) if frame_width else max(float(out[:, 4].max()), 1.0)
+    im_h = float(frame_height) if frame_height else max(float(out[:, 5].max()), 1.0)
+
+    frames = np.rint(out[:, 0]).astype(np.int64)
+    tids = np.rint(out[:, 1]).astype(np.int64)
+    order = np.lexsort((frames, tids))
+    t_sorted = tids[order]
+    u_tids, starts, counts = np.unique(t_sorted, return_index=True, return_counts=True)
+
+    tracks: list[dict[str, Any]] = []
+    arr_by_tid: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    for tid, s, c in zip(u_tids.tolist(), starts.tolist(), counts.tolist(), strict=True):
+        idxs = order[s : s + c]
+        fr = frames[idxs]
+        bx = out[idxs, 2:6]
+        cf = out[idxs, 6]
+        arr_by_tid[tid] = (fr, bx)
+        d_h, d_bh, v_bh = _track_windowed_cmc_kinematics(fr, bx, W, W_inv, use_cmc, fps, im_h)
+        hs = np.maximum(1.0, bx[:, 3] - bx[:, 1])
+        tracks.append(
+            {
+                "tid": tid,
+                "n": c,
+                "d_h": d_h,
+                "d_bh": d_bh,
+                "v_bh": v_bh,
+                "h_rel": float(np.median(hs)) / max(im_h, 1.0),
+                "conf": float(np.median(cf)),
+                "rigid": 0,
+            }
+        )
+
+    act = [
+        t for t in tracks if t["d_h"] >= 0.12 and t["d_bh"] >= 0.85 and t["conf"] >= 0.70 and t["n"] >= 8
+    ]
+    min_act = 4 if mode == "auto" else 3
+    if len(act) < min_act:
+        return out, src_idx, 0
+
+    # Use strongly moving foreground seeds first so parallax-drifting spectators cannot pull down h_act
+    act_strong = [t for t in act if t["d_h"] >= 0.18 and t["conf"] >= 0.72]
+    h_seed = float(np.percentile([t["h_rel"] for t in (act_strong if len(act_strong) >= min_act else act)], 70))
+    v_seed_bh = float(np.median([t["v_bh"] for t in (act_strong if len(act_strong) >= min_act else act)]))
+
+    # Fast early exit before rigid-neighbor check so street/crowd videos add <1 ms overhead
+    small_tracks = {
+        t["tid"]: arr_by_tid[t["tid"]] for t in tracks if t["h_rel"] < 0.88 * h_seed
+    }
+    if mode == "auto" and (v_seed_bh < 0.60 or len(small_tracks) < 12):
+        return out, src_idx, 0
+
+    rigid_cnt = _count_rigid_static_neighbors(small_tracks, fps, im_w, im_h)
+    for t in tracks:
+        t["rigid"] = rigid_cnt.get(t["tid"], 0)
+
+    # Exclude rigidly-locked background tracks from the active foreground cohort before computing h_act/c_act/v_act
+    act_clean = [t for t in act if t["rigid"] < 2]
+    if len(act_clean) < min_act:
+        return out, src_idx, 0
+
+    h_act = float(np.median([t["h_rel"] for t in act_clean]))
+    c_act = float(np.median([t["conf"] for t in act_clean]))
+    v_act_bh = float(np.median([t["v_bh"] for t in act_clean]))
+    act_clean_strong = [t for t in act_clean if t["d_h"] >= 0.18 and t["conf"] >= 0.72]
+    v_strong_bh = (
+        float(np.median([t["v_bh"] for t in act_clean_strong]))
+        if len(act_clean_strong) >= 3
+        else v_act_bh
+    )
+    if mode == "auto" and v_strong_bh < 0.78:
+        return out, src_idx, 0
+
+    bg_cands = [
+        t
+        for t in tracks
+        if t["h_rel"] < 0.85 * h_act
+        and (t["conf"] < c_act - 0.05 or t["h_rel"] < 0.55 * h_act)
+        and (
+            (t["d_h"] < 0.090 and t["d_bh"] < 1.40)
+            or (t["rigid"] >= 2 and t["d_h"] < 0.32 and t["v_bh"] < 0.90 * v_act_bh)
+        )
+    ]
+    if not bg_cands:
+        return out, src_idx, 0
+
+    if mode == "auto":
+        c_bg = float(np.median([t["conf"] for t in bg_cands]))
+        h_bg = float(np.median([t["h_rel"] for t in bg_cands]))
+        mean_bg_pf = sum(t["n"] for t in bg_cands) / max(num_frames, 1)
+        bg_frac = len(bg_cands) / max(len(tracks), 1)
+        rigid_bg = sum(1 for t in bg_cands if t["rigid"] >= 2)
+        dense_crowd = (
+            len(bg_cands) >= 20
+            and bg_frac >= 0.35
+            and mean_bg_pf >= 8.0
+            and rigid_bg >= 15
+            and h_bg <= 0.55 * h_act
+            and (c_act - c_bg) >= 0.08
+        )
+        fast_bimodal = (
+            v_strong_bh >= 1.15
+            and len(bg_cands) >= 18
+            and bg_frac >= 0.30
+            and mean_bg_pf >= 1.5
+            and rigid_bg >= 10
+            and h_bg <= 0.58 * h_act
+            and (c_act - c_bg) >= 0.12
+        )
+        if not (dense_crowd or fast_bimodal):
+            return out, src_idx, 0
+
+    drop_ids = {t["tid"] for t in bg_cands}
+    for t in tracks:
+        if (
+            t["h_rel"] < 0.78 * h_act
+            and (t["conf"] < c_act - 0.04 or t["h_rel"] < 0.55 * h_act)
+            and (t["d_h"] < 0.14 or (t["rigid"] >= 2 and t["d_h"] < 0.35) or t["n"] < 15)
+        ):
+            drop_ids.add(t["tid"])
+
+    keep_mask = ~np.isin(tids, np.fromiter(drop_ids, dtype=np.int64))
+    return out[keep_mask], src_idx[keep_mask], len(drop_ids)
+
+
 def _postprocess_tracks_core(
     rows: np.ndarray,
     *,
@@ -1596,6 +1887,7 @@ def _postprocess_tracks_core(
     allow_long_reid_merge: bool = False,
     min_exit_gap_frames: int = 8,
     reid_prior: tuple[float, float, float] | None = None,
+    suppress_static_background: Literal["off", "auto", "on"] = "off",
 ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
     """Core post-processing engine returning ``(out_rows, source_row_indices, stats)``."""
     arr = np.asarray(rows, dtype=np.float64).reshape(-1, 7)
@@ -1859,7 +2151,62 @@ def _postprocess_tracks_core(
     # Stage 4: Motion- and curvature-adaptive image-space smoothing
     out = _smooth_tracks(out, fps, stride, is_interp=is_interp)
 
-    out_order = np.lexsort((out[:, 1], out[:, 0]))
+    # Stage 5 (optional): CMC-compensated static background crowd suppression (per class)
+    if suppress_static_background not in ("off", "auto", "on"):
+        raise ValueError(
+            f"Unknown suppress_static_background mode: {suppress_static_background!r}. "
+            "Expected 'off', 'auto', or 'on'."
+        )
+    n_suppressed_static = 0
+    if suppress_static_background != "off" and len(out) > 0:
+        if class_ids is not None and len(np.unique(class_ids)) > 1:
+            out_tids = np.rint(out[:, 1]).astype(np.int64)
+            tid_to_cls: dict[int, int] = {}
+            for tid_v, si_v in zip(out_tids.tolist(), src_idx.tolist(), strict=True):
+                if si_v >= 0 and tid_v not in tid_to_cls:
+                    tid_to_cls[tid_v] = int(class_ids[si_v])
+            row_cls = np.array([tid_to_cls.get(t, -1) for t in out_tids.tolist()], dtype=np.int64)
+            kept_outs: list[np.ndarray] = []
+            kept_srcs: list[np.ndarray] = []
+            for cid in np.unique(row_cls).tolist():
+                c_mask = row_cls == cid
+                c_out, c_src, c_sup = _suppress_static_background_crowd(
+                    out[c_mask],
+                    src_idx[c_mask],
+                    W,
+                    W_inv,
+                    use_cmc,
+                    fps,
+                    num_frames,
+                    frame_width,
+                    frame_height,
+                    mode=suppress_static_background,
+                )
+                n_suppressed_static += c_sup
+                if len(c_out):
+                    kept_outs.append(c_out)
+                    kept_srcs.append(c_src)
+            if kept_outs:
+                out = np.vstack(kept_outs)
+                src_idx = np.concatenate(kept_srcs)
+            else:
+                out = np.zeros((0, 7), dtype=np.float64)
+                src_idx = np.zeros((0,), dtype=np.int64)
+        else:
+            out, src_idx, n_suppressed_static = _suppress_static_background_crowd(
+                out,
+                src_idx,
+                W,
+                W_inv,
+                use_cmc,
+                fps,
+                num_frames,
+                frame_width,
+                frame_height,
+                mode=suppress_static_background,
+            )
+
+    out_order = np.lexsort((out[:, 1], out[:, 0])) if len(out) else np.zeros((0,), dtype=np.int64)
     # Realized raw-ID merges (distinct raw IDs folded into the same final track)
     raw_merges = sum(
         max(0, len({int(tids[i]) for i in t.row_indices.tolist()}) - 1) for t in tracklets
@@ -1874,15 +2221,17 @@ def _postprocess_tracks_core(
         }
         for f_re, row_u, row_v, sim in reid_link_meta
     ]
+    unique_after = int(len(np.unique(np.rint(out[:, 1]).astype(np.int64)))) if len(out) else 0
     stats = {
         "unique_tracks_before": unique_before,
-        "unique_tracks_after": len(tracklets),
+        "unique_tracks_after": unique_after,
         "interpolated_rows": n_interp,
         "merges": raw_merges,
         "reid_merges": len(reid_merge_events),
         "splits": n_splits,
         "reid_merge_events": reid_merge_events,
         "reid_calibration": (float(reid_trust), float(mu_same), float(p70_diff)),
+        "suppressed_static_tracks": n_suppressed_static,
     }
     return out[out_order], src_idx[out_order], stats
 
@@ -1899,6 +2248,7 @@ def postprocess_tracks_array(
     cmc_valid: np.ndarray | None = None,
     class_ids: np.ndarray | None = None,
     frame_stride: int = 1,
+    suppress_static_background: Literal["off", "auto", "on"] = "off",
 ) -> np.ndarray:
     """Offline post-processing: suspect-transition splitting + global CMC/Re-ID re-stitching.
 
@@ -1916,6 +2266,7 @@ def postprocess_tracks_array(
         cmc_valid=cmc_valid,
         class_ids=class_ids,
         frame_stride=frame_stride,
+        suppress_static_background=suppress_static_background,
     )
     return out
 
@@ -1933,6 +2284,7 @@ def postprocess_records(
     frame_stride: int = 1,
     allow_long_reid_merge: bool = False,
     min_exit_gap_frames: int = 8,
+    suppress_static_background: Literal["off", "auto", "on"] = "off",
 ) -> PostprocessResult:
     """Post-process a list of Trackflow observation records (matching ``PARQUET_SCHEMA``).
 
@@ -1940,6 +2292,11 @@ def postprocess_records(
     recomputing bounding box dimensions, track ages/hits, and timestamps for interpolated rows.
     """
     t0 = time.perf_counter()
+    if suppress_static_background not in ("off", "auto", "on"):
+        raise ValueError(
+            f"Unknown suppress_static_background mode: {suppress_static_background!r}. "
+            "Expected 'off', 'auto', or 'on'."
+        )
     if not records:
         return PostprocessResult(
             records=[],
@@ -1981,6 +2338,7 @@ def postprocess_records(
         frame_stride=frame_stride,
         allow_long_reid_merge=allow_long_reid_merge,
         min_exit_gap_frames=min_exit_gap_frames,
+        suppress_static_background=suppress_static_background,
     )
 
     src_list = src_idx.tolist()
@@ -2074,6 +2432,7 @@ def postprocess_records(
         splits=stats["splits"],
         elapsed_ms=elapsed_ms,
         reid_merge_events=stats["reid_merge_events"],
+        suppressed_static_tracks=stats.get("suppressed_static_tracks", 0),
     )
 
 
