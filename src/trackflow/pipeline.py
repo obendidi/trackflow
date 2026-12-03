@@ -70,26 +70,37 @@ def fresh_run_dir(stem: str = "run", parent: str | Path = "runs") -> Path:
 
 @contextlib.contextmanager
 def _stop_on_interrupt() -> Iterator[threading.Event]:
-    """Turn the first Ctrl-C into a stop request that ``run`` checks between frames.
+    """Turn the first Ctrl-C or SIGTERM into a stop request that ``run`` checks between frames.
 
-    After that first Ctrl-C the previous handler is back, so a second one interrupts as usual.
-    Signal handlers can only be set from the main thread; elsewhere Ctrl-C keeps its default.
+    SIGTERM is what ``systemctl stop`` and ``docker stop`` send, so a managed run also writes its
+    outputs. After the first signal the previous handlers are back, so a second one interrupts
+    as usual. Signal handlers can only be set from the main thread; elsewhere both keep their
+    defaults.
     """
     stop = threading.Event()
-    previous = signal.getsignal(signal.SIGINT)
-    if threading.current_thread() is not threading.main_thread() or previous is None:
+    if threading.current_thread() is not threading.main_thread():
         yield stop
         return
+    previous = {
+        sig: handler
+        for sig in (signal.SIGINT, signal.SIGTERM)
+        if (handler := signal.getsignal(sig)) is not None
+    }
+
+    def restore() -> None:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
     def request_stop(signum: int, frame: Any) -> None:
         stop.set()
-        signal.signal(signal.SIGINT, previous)
+        restore()
 
-    signal.signal(signal.SIGINT, request_stop)
+    for sig in previous:
+        signal.signal(sig, request_stop)
     try:
         yield stop
     finally:
-        signal.signal(signal.SIGINT, previous)
+        restore()
 
 
 @contextlib.contextmanager
@@ -1111,6 +1122,15 @@ class TrackflowPipeline:
                         "postprocess_mode": self.postprocess_mode,
                     },
                 )
+                writer = rolling
+
+                def _discard_unused_rolling_output(exc_type: Any, *_: Any) -> None:
+                    # Like a batch run, a run that fails or stops before its first data leaves
+                    # no folder behind (``_run_directory`` removes it once it is empty).
+                    if exc_type is not None:
+                        writer.discard_if_empty()
+
+                stack.push(_discard_unused_rolling_output)
 
             supervisor = stack.enter_context(
                 StreamSupervisor(

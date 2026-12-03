@@ -8,6 +8,8 @@ Notable changes in each release. The format follows [Keep a Changelog](https://k
 
 - CLI help now shows the `[transformers]`, `[sam2]`, and `[mcp]` extras and the optional `name=` prefix of `--line`, which `trackflow run`, `multi`, `mcp`, and `models` used to drop.
 - The 0.8.0 notes listed `resume=True` support for rolling 24/7 runs, which does not exist; a restarted stream writes a new run directory.
+- `trackflow run` and `trackflow multi` treat SIGTERM (`systemctl stop`, `docker stop`) like the first Ctrl-C: they stop reading frames and still write every output, instead of exiting without `summary.json`.
+- A `--roll-seconds` run that fails or stops before its first frame (for example, a camera that cannot be opened) no longer leaves a run folder whose `manifest.json` says it is still live.
 
 ## [0.8.0] - 2026-12-02
 
