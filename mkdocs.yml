@@ -98,6 +98,7 @@ nav:
   - Getting Started:
       - Installation & Hardware: getting-started/installation.md
   - Guides:
+      - Agents & MCP: guides/agents.md
       - Trackers: guides/trackers.md
       - Models & Licenses: guides/models.md
       - Text Search & Re-ID: guides/search.md

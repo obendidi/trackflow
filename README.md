@@ -349,9 +349,18 @@ for result in pipeline.stream(frames(), fps=25):
 
 To use your own model, pass any object with a `detect(frame_bgr) -> list[Detection]` method as `detector=`. A custom tracker goes in `tracker_factory=`, which takes any object with `update(detections, frame_bgr=None) -> list[Track]`. The built-in trackers are exported too (`ByteTracker`, `BotSortTracker`, `OcSortTracker`, `BoostTracker`), so you can tune one, for example `tracker_factory=lambda: BoostTracker(use_cmc=False)` for a fixed camera. The package ships type hints (`py.typed`), and `Detector` and `Tracker` are exported as protocols.
 
-## Agent skills
+## Use from an agent
 
-Use Trackflow — and its ONNX computer-vision deployment checklist — from Claude Code, Codex, Antigravity, Cursor, or OpenCode by installing the bundled skills (or point doc-fetchers at [`llms.txt`](https://obendidi.github.io/trackflow/llms.txt)):
+Let your agent ask the questions while Trackflow does the vision work locally. The `[mcp]` extra ships an MCP server that answers from your run folders with counts, tables, and search hits instead of video frames:
+
+```bash
+claude mcp add trackflow -- uvx --from "trackflow-python[mcp]" trackflow mcp /path/to/runs   # Claude Code
+codex mcp add trackflow -- uvx --from "trackflow-python[mcp]" trackflow mcp /path/to/runs    # Codex
+```
+
+The [agents guide](https://obendidi.github.io/trackflow/docs/guides/agents/) covers Cursor, Claude Desktop, runs on another machine over SSH, 24/7 camera runs, and what each tool returns.
+
+To teach a coding agent the CLI itself, install the bundled skills from Claude Code, Codex, Antigravity, Cursor, or OpenCode (or point doc-fetchers at [`llms.txt`](https://obendidi.github.io/trackflow/llms.txt)):
 
 - [`trackflow`](skills/trackflow/SKILL.md): run local tracking, line counting, text search, floorplan projection, anonymization, and exports.
 - [`onnx-vision-deploy`](skills/onnx-vision-deploy/SKILL.md): empirical checklist for ONNX vision deployment across CPU, CUDA, Apple Silicon CoreML, and browser WebGPU/WASM parity.
