@@ -10,6 +10,7 @@ Notable changes in each release. The format follows [Keep a Changelog](https://k
 
 ### Changed
 
+- `trackflow run` on a live source (camera, RTSP/HTTP stream) embeds at most 48 people per frame for Re-ID, a different subset each frame; the tracker matches the rest by motion. On dense MOT20 crowd replays (about 180 people per frame) an M4 Pro now processes about twice as many frames (`5.5` → `12.7` FPS on MOT20-05, `6.4` → `12.9` on MOT20-03) with the same line-count accuracy. Video files and image folders still embed every person.
 - 24/7 `--roll-seconds` runs no longer save raw person thumbnails by default; pass `--save-crops` to keep them. Anonymized runs still never save them, and `--save-crops` with `--anonymize` is an error.
 
 ### Fixed

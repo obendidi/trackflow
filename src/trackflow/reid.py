@@ -95,6 +95,24 @@ def _color_spatial_embedding(crop_bgr: np.ndarray) -> np.ndarray:
     return _l2_normalize(np.concatenate(feats).astype(np.float32))
 
 
+# Re-ID crops embedded per frame on live sources. Re-ID costs about 0.7 ms per crop on an M4 Pro,
+# so a dense frame (180+ people) would spend most of its time here and the stream would drop frames.
+REID_CROPS_PER_FRAME = 48
+
+
+def reid_subset(n: int, rotation: int, budget: int = REID_CROPS_PER_FRAME) -> range:
+    """Indices of the ``n`` eligible detections to embed on a live frame.
+
+    All of them when ``n <= budget``. In denser frames, every ``m``-th detection starting at
+    ``rotation % m``, so per-frame cost stays bounded and successive frames cover every position;
+    the tracker matches the others by motion.
+    """
+    if n <= budget:
+        return range(n)
+    m = -(-n // budget)
+    return range(rotation % m, n, m)
+
+
 class ReidEmbedder:
     """Person identity embeddings: ONNX Re-ID preset (``vit-tiny``, ``osnet``) or HSV color."""
 
