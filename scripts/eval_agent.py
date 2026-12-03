@@ -587,7 +587,7 @@ def cmd_ask(args: argparse.Namespace) -> None:
         json.loads(line)
         for line in (work / "questions.jsonl").read_text(encoding="utf-8").splitlines()
     ]
-    if args.arm == "vlm":
+    if args.arm == "vlm" and not args.all_questions:
         questions = [
             q
             for q in questions
@@ -739,7 +739,11 @@ def cmd_live(args: argparse.Namespace) -> None:
             "lines": [{"name": ln.name, "start": ln.start, "end": ln.end} for ln in lines],
         }
         futures = []
-        ask_times = np.arange(LIVE_WINDOW_S, clip.duration_s, 10.0)
+        # One question time per 10 s slot from 30 s on, at a seeded random offset inside the
+        # slot, so asks do not line up with roll boundaries.
+        rng = np.random.default_rng(args.seed + sum(map(ord, name)))
+        slots = np.arange(LIVE_WINDOW_S, clip.duration_s - 1.0, 10.0)
+        ask_times = [t for t in slots + rng.uniform(0.0, 10.0, len(slots)) if t < clip.duration_s]
         for t_ask in ask_times:
             while capture.video_time() < t_ask:
                 time.sleep(0.2)
@@ -857,7 +861,22 @@ def score_live(args: argparse.Namespace, live_dir: Path) -> None:
     for key in sorted({f"{r['agent']}__{r['model']}" for r in recs}):
         rs = [r for r in recs if f"{r['agent']}__{r['model']}" == key]
         n = len(rs)
+        # Wrong vs ground truth although the finished run was right, and below the finished
+        # run's count: the agent read the window before its last segment closed.
+        stale = sum(
+            r.get("answer") is not None
+            and not correct(r["answer"], r["ground_truth"], "count")
+            and correct(r["ref_full"], r["ground_truth"], "count")
+            and r["answer"] < r["ref_full"]
+            for r in rs
+        )
         per_model[key] = {
+            "stale_misses": stale,
+            "stale_share": stale / n if n else 0.0,
+            "matches_finished_run": sum(
+                correct(r.get("answer"), r["ref_full"], "count") for r in rs
+            )
+            / n,
             "n": n,
             "fidelity_vs_visible_data": sum(
                 correct(r.get("answer"), r["ref_closed"], "count") for r in rs
@@ -878,11 +897,17 @@ def score_live(args: argparse.Namespace, live_dir: Path) -> None:
         "window_seconds": LIVE_WINDOW_S,
         "lag_caused_misses": lag_caused,
         "lag_caused_share": lag_caused / len(by_question) if by_question else 0.0,
-        "s1b_gate": "build the per-event cursor"
+        "data_gate_note": "lag_caused_* use the data visible at the ask instant; the S1b gate "
+        "uses agent-level stale misses (agents read the data seconds later)",
+        "s1b_gate_data_level": "build the per-event cursor"
         if by_question and lag_caused / len(by_question) >= 0.2
         else "roll freshness is enough",
         "per_model": per_model,
     }
+    worst = max((m["stale_share"] for m in per_model.values()), default=0.0)
+    report["s1b_gate"] = (
+        "build the per-event cursor" if worst >= 0.2 else "roll freshness is enough"
+    )
     (live_dir / "answers_scored.jsonl").write_text(
         "".join(json.dumps(r) + "\n" for r in recs), encoding="utf-8"
     )
@@ -1033,6 +1058,11 @@ def main() -> None:
     p.add_argument("--model", default="claude-opus-5-5")
     p.add_argument("--effort", default="", help="Codex reasoning effort; empty = model default")
     p.add_argument("--only", nargs="*", default=[], help="question ids to ask")
+    p.add_argument(
+        "--all-questions",
+        action="store_true",
+        help="ask the vlm arm all questions, not only the matched counting subset",
+    )
     p.add_argument("--jobs", type=int, default=4)
     p.add_argument("--limit", type=int, default=0)
     p.add_argument("--max-turns", type=int, default=30)
@@ -1055,6 +1085,7 @@ def main() -> None:
         ],
         help="agent:model pairs asked the same live questions at the same moment",
     )
+    p.add_argument("--seed", type=int, default=0, help="seed for the random ask offsets")
     p.add_argument("--model-preset", default="dfine-m-amodal")
     p.add_argument("--threshold", type=float, default=0.55)
     p.add_argument("--device", default="coreml")
