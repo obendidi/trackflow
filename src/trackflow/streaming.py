@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import threading
@@ -752,6 +753,25 @@ class RollingObservationWriter:
         self.segments_rotated = 0
         self._closed = False
         self.write_manifest(live=True)
+
+    def discard_if_empty(self) -> None:
+        """Remove ``manifest.json`` and the empty ``segments/`` folder if no data was buffered.
+
+        Used when a run fails or stops before its first frame, so it is not listed as live.
+        A closed writer is left alone.
+        """
+        if (
+            self._closed
+            or self.segments_rotated
+            or self._track_rows
+            or self._events_buf
+            or self._aliases_buf
+            or self._cards_buf
+        ):
+            return
+        (self.out_dir / "manifest.json").unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            self.segments_dir.rmdir()
 
     def append_track(self, record: dict[str, Any]) -> bool:
         """Buffer one observation row; returns ``True`` if this call triggered a segment roll."""

@@ -43,7 +43,7 @@ trackflow run crowd.mp4 \
 | `--display` | `False` | Open an OpenCV live window (requires `trackflow-python[display]`) |
 
 !!! tip "Graceful Ctrl-C"
-    Pressing **Ctrl-C** once during `trackflow run` stops reading frames and still finalizes every export, `summary.json`, and `track_cards.json`. Pressing Ctrl-C a second time aborts immediately without writing outputs.
+    Pressing **Ctrl-C** once during `trackflow run` (or sending SIGTERM, as `systemctl stop` and `docker stop` do) stops reading frames and still finalizes every export, `summary.json`, and `track_cards.json`. Pressing Ctrl-C a second time aborts immediately without writing outputs.
 
 ---
 

@@ -49,23 +49,24 @@ class _SyntheticMotionDetector:
 
 
 class _InterruptingDetector(_SyntheticMotionDetector):
-    """Sends Ctrl-C to its own process, ``presses`` times, while detecting frame ``at_frame``."""
+    """Sends ``sig`` to its own process, ``presses`` times, while detecting frame ``at_frame``."""
 
-    def __init__(self, at_frame: int, presses: int = 1) -> None:
+    def __init__(self, at_frame: int, presses: int = 1, sig: int = signal.SIGINT) -> None:
         super().__init__()
-        self.at_frame, self.presses = at_frame, presses
+        self.at_frame, self.presses, self.sig = at_frame, presses, sig
 
     def detect(self, frame_bgr: np.ndarray) -> list[Detection]:
         if self.step == self.at_frame:
             for _ in range(self.presses):
-                signal.raise_signal(signal.SIGINT)
+                signal.raise_signal(self.sig)
         return super().detect(frame_bgr)
 
 
-def test_ctrl_c_stops_the_run_and_writes_every_output(tmp_path: Path) -> None:
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM], ids=["ctrl-c", "sigterm"])
+def test_stop_signal_stops_the_run_and_writes_every_output(tmp_path: Path, sig: int) -> None:
     vid_path = generate_synthetic_crowd_video(tmp_path / "crowd.mp4", num_frames=20)
-    handler = signal.getsignal(signal.SIGINT)
-    pipe = TrackflowPipeline(model="synthetic", detector=_InterruptingDetector(at_frame=5))
+    handlers = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
+    pipe = TrackflowPipeline(model="synthetic", detector=_InterruptingDetector(5, sig=sig))
 
     summary = pipe.run(
         str(vid_path), output_dir=tmp_path / "run", save_video=False, exports=("jsonl",)
@@ -74,7 +75,18 @@ def test_ctrl_c_stops_the_run_and_writes_every_output(tmp_path: Path) -> None:
     assert summary.processed_frames == 6
     for name in ("tracks.jsonl", "track_cards.json", "events.json", "summary.json"):
         assert (tmp_path / "run" / name).is_file()
-    assert signal.getsignal(signal.SIGINT) is handler
+    assert {s: signal.getsignal(s) for s in handlers} == handlers
+
+
+def test_rolling_run_that_never_reads_a_frame_leaves_no_folder(tmp_path: Path) -> None:
+    broken = tmp_path / "broken.mp4"
+    broken.write_bytes(b"not a video")
+    pipe = TrackflowPipeline(model="synthetic", detector=_SyntheticMotionDetector())
+
+    with pytest.raises(RuntimeError):
+        pipe.run(str(broken), output_dir=tmp_path / "run", save_video=False, roll_seconds=5)
+
+    assert not (tmp_path / "run").exists()
 
 
 def test_second_ctrl_c_aborts_the_run(tmp_path: Path) -> None:
