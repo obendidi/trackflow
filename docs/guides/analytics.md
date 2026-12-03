@@ -143,6 +143,6 @@ trackflow run lobby.mp4 --anonymize skeleton
 
 ### Important limits to know
 
-- **Covers all person detections**: Anonymization masks every detected person box — including low-confidence detections and people temporarily missed by the tracker — even if `--classes` is set to another class. Anonymized runs never write person crops or thumbnails.
+- **Covers all person detections**: Anonymization masks every detected person box — including low-confidence detections and people temporarily missed by the tracker — even if `--classes` is set to another class. Anonymized runs never write person crops or thumbnails. Without `--anonymize`, a run saves one raw thumbnail per track under `crops/` for the inspector and report; `--no-save-crops` turns that off, and 24/7 `--roll-seconds` runs skip it unless you pass `--save-crops`.
 - **Best-effort on detector misses**: If the detector misses a person on a given frame, that person is not blurred on that frame.
 - **`face-blur` uses no face detector**: It masks the top 30% of the person box. If someone is lying down, bending over, or raising their arms, their head can sit outside that region. Use `blur` or `pixelate` when full coverage is required.

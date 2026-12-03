@@ -516,6 +516,7 @@ class TrackflowPipeline:
         query: str | None = None,
         query_threshold: float | None = None,
         anonymize: AnonymizeMode = "none",
+        save_crops: bool | None = None,
         homography: FloorplanHomography | str | Path | None = None,
         lines: Sequence[CountingLine] = (),
         detector: Detector | None = None,
@@ -548,6 +549,11 @@ class TrackflowPipeline:
         self.classes = sorted(self._allowed) if self._allowed is not None else ["all"]
         self.query = query.strip() if query else None
         self.anonymize_mode: AnonymizeMode = anonymize
+        if save_crops and anonymize != "none":
+            raise ValueError(
+                "--save-crops writes raw person crops, so it cannot be combined with --anonymize."
+            )
+        self.save_crops = save_crops
 
         # Validate mask fallback options early before loading detectors/embedders.
         mf_name = mask_fallback.strip() if isinstance(mask_fallback, str) else None
@@ -695,6 +701,17 @@ class TrackflowPipeline:
             iou_buffer=iou_buffer_for_interval(frame_dt),
             use_cmc=self.use_cmc,
         )
+
+    def _crops_dir(self, out_dir: Path, *, rolling: bool) -> Path | None:
+        """Folder for raw person-crop thumbnails, or ``None`` when this run saves none.
+
+        Anonymized runs never save crops. Otherwise ``save_crops`` decides, and by default only
+        finite runs save them: a 24/7 ``--roll-seconds`` run would keep raw crops indefinitely.
+        """
+        if self.anonymize_mode != "none":
+            return None
+        save = self.save_crops if self.save_crops is not None else not rolling
+        return out_dir / "crops" if save else None
 
     def _new_cards(
         self,
@@ -1389,7 +1406,7 @@ class TrackflowPipeline:
                         card_index = self._new_cards(
                             tracker,
                             stride,
-                            out_dir / "crops" if self.anonymize_mode == "none" else None,
+                            self._crops_dir(out_dir, rolling=rolling is not None),
                             enable_online_reid_merge=False if use_stream_pp else None,
                         )
                         if self.homography is not None:
@@ -1833,7 +1850,7 @@ class TrackflowPipeline:
             card_index = self._new_cards(
                 tracker,
                 stride,
-                out_dir / "crops" if self.anonymize_mode == "none" else None,
+                self._crops_dir(out_dir, rolling=False),
                 enable_online_reid_merge=False if self.postprocess else None,
             )
             floorplan = self.homography.fresh() if self.homography else None
