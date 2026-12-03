@@ -204,6 +204,14 @@ def run(
             help="Privacy mode: none, blur, pixelate, face-blur (top 30% of each person box), skeleton.",
         ),
     ] = "none",
+    save_crops: Annotated[
+        bool | None,
+        typer.Option(
+            "--save-crops/--no-save-crops",
+            help="Save one raw person-crop thumbnail per track under crops/ (default: on for files "
+            "and folders, off for --roll-seconds runs; never with --anonymize).",
+        ),
+    ] = None,
     homography: Annotated[
         Path | None, typer.Option("--homography", help="4-point floorplan calibration JSON file.")
     ] = None,
@@ -313,6 +321,7 @@ def run(
             query=query,
             query_threshold=query_threshold,
             anonymize=anonymize,  # type: ignore[arg-type]
+            save_crops=save_crops,
             homography=homography,
             lines=lines,
         )

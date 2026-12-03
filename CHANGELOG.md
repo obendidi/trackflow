@@ -4,6 +4,14 @@ Notable changes in each release. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+### Added
+
+- `--save-crops/--no-save-crops` for `trackflow run` (`TrackflowPipeline(save_crops=...)`) controls the raw per-track thumbnails under `crops/` separately from `--anonymize`.
+
+### Changed
+
+- 24/7 `--roll-seconds` runs no longer save raw person thumbnails by default; pass `--save-crops` to keep them. Anonymized runs still never save them, and `--save-crops` with `--anonymize` is an error.
+
 ### Fixed
 
 - CLI help now shows the `[transformers]`, `[sam2]`, and `[mcp]` extras and the optional `name=` prefix of `--line`, which `trackflow run`, `multi`, `mcp`, and `models` used to drop.

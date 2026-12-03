@@ -104,6 +104,45 @@ def test_output_isolation_and_concurrent_runs(tmp_path, monkeypatch):
         assert load_run_payload(out)["diagnostics"]["total_observations"] == 3
 
 
+@pytest.mark.parametrize(
+    ("save_crops", "roll_seconds", "saved"),
+    [
+        (None, None, True),  # files and folders keep thumbnails by default
+        (None, 60.0, False),  # 24/7 rolling runs do not, unless asked
+        (True, 60.0, True),
+        (False, None, False),
+    ],
+)
+def test_save_crops_defaults_and_overrides(tmp_path, save_crops, roll_seconds, saved):
+    from trackflow.benchmark import generate_synthetic_crowd_video
+
+    source = generate_synthetic_crowd_video(tmp_path / "clip.mp4", num_frames=6)
+    pipe = TrackflowPipeline(detector=NestedObjects(), save_crops=save_crops)
+    pipe.run(
+        source,
+        output_dir=tmp_path / "run",
+        save_video=False,
+        exports=["jsonl"],
+        roll_seconds=roll_seconds,
+    )
+    assert bool(list((tmp_path / "run" / "crops").glob("*.jpg"))) is saved
+
+
+def test_save_crops_rejects_anonymized_runs(tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match="--anonymize"):
+        TrackflowPipeline(detector=NestedObjects(), anonymize="blur", save_crops=True)
+
+    monkeypatch.setattr("trackflow.pipeline.create_detector", lambda **_kwargs: NestedObjects())
+    source = image_sequence(tmp_path / "images", 2)
+    res = CliRunner().invoke(app, ["run", str(source), "--anonymize", "blur", "--save-crops"])
+    assert res.exit_code == 2, res.output
+    res = CliRunner().invoke(
+        app, ["run", str(source), "-o", str(tmp_path / "run"), "--no-video", "--no-save-crops"]
+    )
+    assert res.exit_code == 0, res.output
+    assert not (tmp_path / "run" / "crops").exists()
+
+
 def test_privacy_receives_people_even_when_tracking_other_classes(tmp_path, monkeypatch):
     calls = []
 

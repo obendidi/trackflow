@@ -95,7 +95,7 @@ trackflow run lobby.mp4 --anonymize face-blur   # top 30% of each person box (bo
 trackflow run lobby.mp4 --anonymize blur        # or pixelate / skeleton (no source pixels saved)
 ```
 
-- Anonymized runs suppress saving person crops/thumbnails. Recommend `blur` or `pixelate` over `face-blur` when subjects bend, sit, or are partially cropped.
+- Anonymized runs suppress saving person crops/thumbnails; `--roll-seconds` runs skip them by default (`--save-crops` / `--no-save-crops` override). Recommend `blur` or `pixelate` over `face-blur` when subjects bend, sit, or are partially cropped.
 
 ### 6. Python streaming API (no disk writes)
 
