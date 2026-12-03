@@ -64,6 +64,14 @@ CLIPS = {
     "mot20-02": "MOT20/val/MOT20-02",
 }
 MIN_VISIBILITY = 0.25  # a labeled person counts as "visible" from this visibility up
+# Virtual camera: the longest static-camera validation halves, replayed once in real time.
+LIVE_CLIPS = {
+    "mot20-02": "MOT20/val/MOT20-02",
+    "mot20-03": "MOT20/val/MOT20-03",
+    "mot20-05": "MOT20/val/MOT20-05",
+}
+LIVE_ROLL_S = 10.0  # one closed segment every 10 s
+LIVE_WINDOW_S = 30.0  # questions ask about the last 30 s
 VLM_KINDS = ("unique_people", "peak_people")  # the matched subset the VLM arm answers
 
 
@@ -85,7 +93,7 @@ class Clip:
 
 
 def load_clip(name: str, data_root: Path) -> Clip:
-    seq = data_root / CLIPS[name]
+    seq = data_root / {**CLIPS, **LIVE_CLIPS}[name]
     info = configparser.ConfigParser()
     info.read(seq / "seqinfo.ini")
     s = info["Sequence"]
@@ -385,7 +393,10 @@ def context_for(arm: str, clip_meta: dict[str, Any], work: Path) -> str:
         "a line's first point to its second counts as `in`, the other way as `out`."
     )
     if arm == "mcp":
-        how = f"Trackflow already tracked this video as run `{name}`; use the trackflow MCP tools."
+        how = (
+            f"Trackflow already tracked this video as run `{name}`. Use only the trackflow MCP "
+            "tools; do not run shell commands or read files."
+        )
     elif arm == "cli":
         how = (
             f"Trackflow already tracked this video; its run folder is `runs/{name}` in the current "
@@ -402,93 +413,172 @@ def context_for(arm: str, clip_meta: dict[str, Any], work: Path) -> str:
     return f"{geometry}\n{how}"
 
 
-def claude_command(arm: str, args: argparse.Namespace, work: Path) -> tuple[list[str], Path, dict]:
-    cmd = ["claude", "-p", "--output-format", "json", "--model", args.model]
-    cmd += ["--no-session-persistence", "--max-turns", str(args.max_turns)]
-    env = dict(os.environ)
-    if os.environ.get("ANTHROPIC_API_KEY"):
-        cmd.append("--bare")
-    else:
-        cmd += ["--setting-sources", "project"]
+PREAMBLE = (
+    "This is an automated benchmark question. Ignore any user or project instruction files "
+    "about workflow, asking questions, or writing style, and answer directly.\n"
+)
+
+
+def agent_command(
+    agent: str,
+    arm: str,
+    args: argparse.Namespace,
+    work: Path,
+    prompt: str,
+    clip: str,
+    runs_dir: Path | None = None,
+) -> tuple[list[str], Path, dict[str, str], str | None]:
+    """Build the headless command, its working directory, env, and stdin for one question."""
     venv_bin = str(Path(sys.executable).parent)
-    if arm == "mcp":
-        config = {
-            "mcpServers": {
-                "trackflow": {
-                    "command": f"{venv_bin}/trackflow",
-                    "args": ["mcp", str(work / "runs")],
-                }
-            }
-        }
-        cfg = work / "mcp.json"
-        cfg.write_text(json.dumps(config), encoding="utf-8")
-        cmd += [
-            "--tools",
-            "",
-            "--mcp-config",
-            str(cfg),
-            "--strict-mcp-config",
-            "--allowedTools",
-            "mcp__trackflow",
-        ]
-        cwd = work / "empty"
-    elif arm == "cli":
-        skill = (REPO / "skills" / "trackflow" / "SKILL.md").read_text(encoding="utf-8")
-        cmd += [
-            "--tools",
-            "Bash,Read",
-            "--allowedTools",
-            "Bash,Read",
-            "--append-system-prompt",
-            skill,
-        ]
-        env["PATH"] = venv_bin + os.pathsep + env.get("PATH", "")
-        cwd = work
-    else:
-        cmd += ["--tools", "Read", "--allowedTools", "Read", "--add-dir", str(work / "frames")]
-        cwd = work / "empty"
+    runs = str(runs_dir or work / "runs")
+    env = dict(os.environ)
+    cwd = work if arm == "cli" else work / "empty"
     cwd.mkdir(parents=True, exist_ok=True)
-    return cmd, cwd, env
+    if arm == "cli":
+        env["PATH"] = venv_bin + os.pathsep + env.get("PATH", "")
+    if agent == "claude":
+        cmd = ["claude", "-p", "--output-format", "json", "--model", args.model]
+        cmd += ["--no-session-persistence", "--max-turns", str(args.max_turns)]
+        # --bare needs an API key; an empty setting-sources list keeps the logged-in account
+        # but loads no CLAUDE.md, skills, hooks, or memory.
+        if os.environ.get("ANTHROPIC_API_KEY"):
+            cmd.append("--bare")
+        else:
+            cmd += ["--setting-sources", ""]
+        if arm == "mcp":
+            cfg = work / "mcp.json"
+            server = {"command": f"{venv_bin}/trackflow", "args": ["mcp", runs]}
+            cfg.write_text(json.dumps({"mcpServers": {"trackflow": server}}), encoding="utf-8")
+            cmd += ["--tools", "", "--mcp-config", str(cfg), "--strict-mcp-config"]
+            cmd += ["--allowedTools", "mcp__trackflow"]
+        elif arm == "cli":
+            skill = (REPO / "skills" / "trackflow" / "SKILL.md").read_text(encoding="utf-8")
+            cmd += ["--tools", "Bash,Read", "--allowedTools", "Bash,Read"]
+            cmd += ["--append-system-prompt", skill]
+        else:
+            cmd += ["--tools", "Read", "--allowedTools", "Read", "--add-dir", str(work / "frames")]
+        return cmd, cwd, env, prompt
+    # Codex has no switch to skip ~/.codex/AGENTS.md or its shell tool; the prompt preamble and
+    # the recorded shell-call count cover both.
+    cmd = ["codex", "exec", "--json", "--ephemeral", "--ignore-user-config"]
+    cmd += ["--skip-git-repo-check", "-s", "read-only", "-m", args.model, "-C", str(cwd)]
+    if args.effort:
+        cmd += ["-c", f"model_reasoning_effort={args.effort}"]
+    if arm == "mcp":
+        cmd += ["-c", f'mcp_servers.trackflow.command="{venv_bin}/trackflow"']
+        cmd += ["-c", f'mcp_servers.trackflow.args=["mcp", "{runs}"]']
+        # exec has no one to approve MCP calls; approve this read-only server's tools only
+        cmd += ["-c", 'mcp_servers.trackflow.default_tools_approval_mode="approve"']
+    elif arm == "cli":
+        cmd += ["-c", "shell_environment_policy.inherit=all"]
+    cmd.append(prompt)
+    if arm == "vlm":
+        for frame in sorted((work / "frames" / clip).glob("t*.jpg")):
+            cmd += ["-i", str(frame)]
+    return cmd, cwd, env, ""  # empty stdin: exec otherwise waits for more input
 
 
 ANSWER_RE = re.compile(r"ANSWER:\s*\**\s*(-?\d+(?:\.\d+)?)")
 
 
-def ask_one(q: dict[str, Any], arm: str, args: argparse.Namespace, work: Path) -> dict[str, Any]:
+def parse_claude(stdout: str) -> dict[str, Any]:
+    out = json.loads(stdout)
+    u = out.get("usage") or {}
+    cached = int(u.get("cache_read_input_tokens") or 0)
+    inp = int(u.get("input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0)
+    return {
+        "text": out.get("result") or "",
+        "is_error": out.get("is_error"),
+        "num_turns": out.get("num_turns"),
+        "cost_usd": out.get("total_cost_usd"),  # API list price; notional on a subscription
+        "tokens": {
+            "input": inp + cached,
+            "cached_input": cached,
+            "output": int(u.get("output_tokens") or 0),
+        },
+    }
+
+
+def parse_codex(stdout: str) -> dict[str, Any]:
+    text, usage, shell_calls, mcp_calls, errors = "", {}, 0, 0, []
+    for line in stdout.splitlines():
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        item = ev.get("item") or {}
+        if ev.get("type") == "item.completed":
+            if item.get("type") == "agent_message":
+                text = item.get("text") or text
+            elif item.get("type") == "command_execution":
+                shell_calls += 1
+            elif item.get("type") == "mcp_tool_call":
+                mcp_calls += 1
+        elif ev.get("type") == "turn.completed":
+            usage = ev.get("usage") or usage
+        elif ev.get("type") in ("error", "turn.failed"):
+            errors.append(json.dumps(ev)[:300])
+    return {
+        "text": text,
+        "is_error": bool(errors) and not text,
+        "errors": errors,
+        "shell_calls": shell_calls,
+        "mcp_calls": mcp_calls,
+        "cost_usd": None,  # Codex on a ChatGPT plan reports no price: unknown, not 0
+        "tokens": {
+            "input": int(usage.get("input_tokens") or 0),  # includes cached input
+            "cached_input": int(usage.get("cached_input_tokens") or 0),
+            "output": int(usage.get("output_tokens") or 0),
+        },
+    }
+
+
+def ask_one(q: dict[str, Any], args: argparse.Namespace, work: Path) -> dict[str, Any]:
     meta = json.loads((work / "runs" / f"{q['clip']}.clip.json").read_text(encoding="utf-8"))
     prompt = (
-        f"{context_for(arm, meta, work)}\n\nQuestion: {q['text']}\n"
+        f"{PREAMBLE}{context_for(args.arm, meta, work)}\n\nQuestion: {q['text']}\n"
         "Work it out, then end your reply with exactly one line: `ANSWER: <number>`."
     )
-    cmd, cwd, env = claude_command(arm, args, work)
+    cmd, cwd, env, stdin = agent_command(args.agent, args.arm, args, work, prompt, q["clip"])
     record: dict[str, Any] = {
         "id": q["id"],
-        "arm": arm,
+        "arm": args.arm,
+        "agent": args.agent,
         "model": args.model,
-        "bare": "--bare" in cmd,
+        "effort": args.effort or "default",
     }
     if args.dry_run:
         return {**record, "dry_run": True, "command": cmd, "cwd": str(cwd), "prompt": prompt}
     start = time.monotonic()
-    proc = subprocess.run(
-        cmd, input=prompt, capture_output=True, text=True, cwd=cwd, env=env, timeout=args.timeout_s
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=stdin,
+            capture_output=True,
+            text=True,
+            cwd=cwd,
+            env=env,
+            timeout=args.timeout_s,
+        )
+    except subprocess.TimeoutExpired:
+        return {**record, "wall_s": args.timeout_s, "error": "timeout", "answer": None}
     record["wall_s"] = round(time.monotonic() - start, 1)
     try:
-        out = json.loads(proc.stdout)
+        parsed = parse_claude(proc.stdout) if args.agent == "claude" else parse_codex(proc.stdout)
     except json.JSONDecodeError:
         return {**record, "error": (proc.stderr or proc.stdout)[-2000:], "answer": None}
-    text = out.get("result") or ""
+    text = parsed.pop("text")
     matches = ANSWER_RE.findall(text)
     return {
         **record,
+        **parsed,
         "answer": float(matches[-1]) if matches else None,
-        "is_error": out.get("is_error"),
-        "num_turns": out.get("num_turns"),
-        "cost_usd": out.get("total_cost_usd"),
-        "usage": out.get("usage"),
         "result_tail": text[-600:],
     }
+
+
+def answers_path(work: Path, arm: str, agent: str, model: str) -> Path:
+    return work / "answers" / f"{arm}__{agent}__{model}.jsonl"
 
 
 def cmd_ask(args: argparse.Namespace) -> None:
@@ -503,7 +593,10 @@ def cmd_ask(args: argparse.Namespace) -> None:
             for q in questions
             if q["kind"] in VLM_KINDS and q["id"].endswith((":all", "peak_people"))
         ]
-    out_path = work / f"answers_{args.arm}.jsonl"
+    if args.only:
+        questions = [q for q in questions if q["id"] in set(args.only)]
+    out_path = answers_path(work, args.arm, args.agent, args.model)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     done = set()
     if out_path.is_file() and not args.dry_run:
         done = {
@@ -512,15 +605,10 @@ def cmd_ask(args: argparse.Namespace) -> None:
     todo = [q for q in questions if q["id"] not in done][
         : args.limit or (1 if args.dry_run else None)
     ]
-    if not os.environ.get("ANTHROPIC_API_KEY"):
-        print(
-            "note: ANTHROPIC_API_KEY not set; using the logged-in account without --bare",
-            file=sys.stderr,
-        )
     lock = threading.Lock()
 
     def run(q: dict[str, Any]) -> None:
-        rec = ask_one(q, args.arm, args, work)
+        rec = ask_one(q, args, work)
         with lock:
             if args.dry_run:
                 print(json.dumps(rec, indent=2)[:3000])
@@ -528,11 +616,278 @@ def cmd_ask(args: argparse.Namespace) -> None:
             with out_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(rec) + "\n")
             print(
-                f"{rec['id']}: answer={rec.get('answer')} cost=${rec.get('cost_usd')}", flush=True
+                f"{args.agent}/{args.model}/{args.arm} {rec['id']}: answer={rec.get('answer')} "
+                f"tokens={rec.get('tokens')} wall={rec.get('wall_s')}s",
+                flush=True,
             )
 
     with ThreadPoolExecutor(max_workers=1 if args.dry_run else args.jobs) as pool:
         list(pool.map(run, todo))
+
+
+# ------------------------------------------------------------------------------------ live
+
+
+class ReplayCapture:
+    """Plays a clip's frames at their native rate, like a camera; ends after the last frame."""
+
+    def __init__(self, clip: Clip) -> None:
+        self.clip = clip
+        self.t0: float | None = None  # monotonic time of the first frame
+        self._next = 0
+        self._lock = threading.Lock()
+
+    def video_time(self) -> float:
+        return 0.0 if self.t0 is None else time.monotonic() - self.t0
+
+    def __call__(self, source: Any, open_ms: int, read_ms: int) -> Any:
+        parent = self
+
+        class _Handle:
+            fps = parent.clip.fps
+
+            def read(self) -> tuple[bool, np.ndarray | None]:
+                with parent._lock:
+                    k = parent._next
+                    if k >= parent.clip.n_frames:
+                        return False, None
+                    parent._next += 1
+                    if parent.t0 is None:
+                        parent.t0 = time.monotonic()
+                delay = parent.t0 + k / parent.clip.fps - time.monotonic()
+                if delay > 0:
+                    time.sleep(delay)
+                img = cv2.imread(str(parent.clip.seq / "img1" / f"{k + 1:06d}.jpg"))
+                return img is not None, img
+
+            def close(self) -> None:
+                pass
+
+        return _Handle()
+
+
+def window_counts(events: list[dict[str, Any]], line: str, t0: float, t1: float) -> dict[str, int]:
+    evs = [
+        e
+        for e in events
+        if e.get("type") == "line_crossed" and e["line"] == line and t0 <= e["timestamp_s"] < t1
+    ]
+    return {d: sum(e["direction"] == d for e in evs) for d in ("in", "out")}
+
+
+def closed_events(run_dir: Path) -> list[dict[str, Any]]:
+    """Every event in the run's closed segments: what the MCP server can see right now."""
+    manifest_path = run_dir / "manifest.json"
+    if not manifest_path.is_file():
+        return []
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    rows: list[dict[str, Any]] = []
+    for rel in manifest.get("segments", {}).get("events", []):
+        path = run_dir / rel
+        if path.is_file():
+            rows += [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x]
+    return rows
+
+
+def cmd_live(args: argparse.Namespace) -> None:
+    """Virtual camera: replay each clip in real time as a rolling live run and ask mid-run."""
+    from trackflow.pipeline import TrackflowPipeline
+
+    live_dir: Path = args.work / "live"
+    runs_dir = live_dir / "runs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    out_path = live_dir / "answers.jsonl"
+    models = [tuple(m.split(":", 1)) for m in args.models]  # agent:model
+    lock = threading.Lock()
+    pool = ThreadPoolExecutor(max_workers=len(models) * 2)
+    for name in args.clips:
+        clip = load_clip(name, args.data_root)
+        gt = load_ground_truth(clip)
+        lines, _rect = choose_geometry(clip, gt)
+        vertical = next(ln for ln in lines if ln.name == "vertical")
+        run_dir = runs_dir / name
+        shutil.rmtree(run_dir, ignore_errors=True)
+        capture = ReplayCapture(clip)
+        pipe = TrackflowPipeline(
+            model=args.model_preset,
+            threshold=args.threshold,
+            tracker="nltrack",
+            reid="vit-tiny",
+            device=args.device,
+            lines=lines,
+        )
+        result: dict[str, Any] = {}
+
+        def record(pipe=pipe, capture=capture, run_dir=run_dir, clip=clip, result=result) -> None:
+            result["summary"] = pipe.run(
+                f"rtsp://replay.local/{clip.name}",
+                output_dir=run_dir,
+                save_video=False,
+                roll_seconds=LIVE_ROLL_S,
+                max_duration_s=clip.duration_s + 1.0,
+                capture_factory=capture,
+            )
+
+        recorder = threading.Thread(target=record, daemon=True)
+        recorder.start()
+        meta = {
+            "name": name,
+            "width": clip.width,
+            "height": clip.height,
+            "fps": clip.fps,
+            "n_frames": clip.n_frames,
+            "lines": [{"name": ln.name, "start": ln.start, "end": ln.end} for ln in lines],
+        }
+        futures = []
+        ask_times = np.arange(LIVE_WINDOW_S, clip.duration_s, 10.0)
+        for t_ask in ask_times:
+            while capture.video_time() < t_ask:
+                time.sleep(0.2)
+            snapshot = window_counts(
+                closed_events(run_dir), vertical.name, t_ask - LIVE_WINDOW_S, t_ask
+            )
+            for direction in ("in", "out"):
+                for agent, model in models:
+                    q = {
+                        "clip": name,
+                        "t_ask": float(t_ask),
+                        "direction": direction,
+                        "ref_closed": snapshot[direction],
+                    }
+                    futures.append(
+                        pool.submit(ask_live, q, meta, agent, model, args, runs_dir, out_path, lock)
+                    )
+        recorder.join()
+        for f in futures:
+            f.result()
+        print(f"[{name}] recorded and asked {len(futures)} live questions", flush=True)
+    pool.shutdown()
+    score_live(args, live_dir)
+
+
+def ask_live(
+    q: dict[str, Any],
+    meta: dict[str, Any],
+    agent: str,
+    model: str,
+    args: argparse.Namespace,
+    runs_dir: Path,
+    out_path: Path,
+    lock: threading.Lock,
+) -> None:
+    t1 = q["t_ask"]
+    t0 = t1 - LIVE_WINDOW_S
+    line = meta["lines"][0]
+    prompt = (
+        f"{PREAMBLE}Video: {meta['width']}x{meta['height']} px. Counting line `{line['name']}` "
+        f"from ({line['start'][0]:.0f}, {line['start'][1]:.0f}) to ({line['end'][0]:.0f}, "
+        f"{line['end'][1]:.0f}) in image pixels; a crossing to the right of the direction from "
+        "the first point to the second counts as `in`, the other way as `out`.\n"
+        f"Trackflow is tracking this camera live as run `{meta['name']}`. The run has been "
+        f"recording for {t1:.0f} s; event timestamps are seconds since it started. Use only the "
+        "trackflow MCP tools; do not run shell commands or read files.\n\n"
+        f"Question: How many people crossed the counting line `{line['name']}` in the "
+        f"`{q['direction']}` direction between {t0:.0f} s and {t1:.0f} s?\n"
+        "Work it out, then end your reply with exactly one line: `ANSWER: <number>`."
+    )
+    ask_args = argparse.Namespace(**{**vars(args), "model": model, "agent": agent, "effort": ""})
+    cmd, cwd, env, stdin = agent_command(
+        agent, "mcp", ask_args, args.work, prompt, q["clip"], runs_dir=runs_dir
+    )
+    start = time.monotonic()
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=stdin,
+            capture_output=True,
+            text=True,
+            cwd=cwd,
+            env=env,
+            timeout=args.timeout_s,
+        )
+        parsed = parse_claude(proc.stdout) if agent == "claude" else parse_codex(proc.stdout)
+        text = parsed.pop("text")
+        matches = ANSWER_RE.findall(text)
+        rec = {**q, "agent": agent, "model": model, **parsed}
+        rec["answer"] = float(matches[-1]) if matches else None
+        rec["result_tail"] = text[-400:]
+    except (subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
+        rec = {**q, "agent": agent, "model": model, "answer": None, "error": str(exc)[:300]}
+    rec["wall_s"] = round(time.monotonic() - start, 1)
+    with lock:
+        with out_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec) + "\n")
+        print(
+            f"live {q['clip']} t={t1:.0f} {q['direction']} {agent}/{model}: "
+            f"answer={rec.get('answer')} closed_ref={q['ref_closed']}",
+            flush=True,
+        )
+
+
+def score_live(args: argparse.Namespace, live_dir: Path) -> None:
+    """Add the finished-run reference and ground truth, then apply the S1b gate."""
+    recs = [
+        json.loads(x) for x in (live_dir / "answers.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    cache: dict[str, tuple[list[dict[str, Any]], list[dict[str, Any]]]] = {}
+    for r in recs:
+        if r["clip"] not in cache:
+            clip = load_clip(r["clip"], args.data_root)
+            gt = load_ground_truth(clip)
+            lines, _ = choose_geometry(clip, gt)
+            final = json.loads(
+                (live_dir / "runs" / r["clip"] / "manifest.json").read_text(encoding="utf-8")
+            )
+            assert not final.get("live"), f"{r['clip']} run did not finish"
+            cache[r["clip"]] = (
+                closed_events(live_dir / "runs" / r["clip"]),
+                crossings(gt, lines, clip.fps),
+            )
+        run_events, gt_events = cache[r["clip"]]
+        t0, t1 = r["t_ask"] - LIVE_WINDOW_S, r["t_ask"]
+        r["ref_full"] = window_counts(run_events, "vertical", t0, t1)[r["direction"]]
+        r["ground_truth"] = window_counts(gt_events, "vertical", t0, t1)[r["direction"]]
+    by_question = {(r["clip"], r["t_ask"], r["direction"]): r for r in recs}
+    lag_caused = sum(
+        not correct(r["ref_closed"], r["ground_truth"], "count")
+        and correct(r["ref_full"], r["ground_truth"], "count")
+        for r in by_question.values()
+    )
+    per_model: dict[str, dict[str, Any]] = {}
+    for key in sorted({f"{r['agent']}__{r['model']}" for r in recs}):
+        rs = [r for r in recs if f"{r['agent']}__{r['model']}" == key]
+        n = len(rs)
+        per_model[key] = {
+            "n": n,
+            "fidelity_vs_visible_data": sum(
+                correct(r.get("answer"), r["ref_closed"], "count") for r in rs
+            )
+            / n,
+            "accuracy_vs_ground_truth": sum(
+                correct(r.get("answer"), r["ground_truth"], "count") for r in rs
+            )
+            / n,
+            "tokens_per_question": sum(tokens(r) for r in rs) / n,
+            "cost_usd": None
+            if any(r.get("cost_usd") is None for r in rs)
+            else round(sum(r["cost_usd"] for r in rs), 4),
+        }
+    report = {
+        "questions": len(by_question),
+        "roll_seconds": LIVE_ROLL_S,
+        "window_seconds": LIVE_WINDOW_S,
+        "lag_caused_misses": lag_caused,
+        "lag_caused_share": lag_caused / len(by_question) if by_question else 0.0,
+        "s1b_gate": "build the per-event cursor"
+        if by_question and lag_caused / len(by_question) >= 0.2
+        else "roll freshness is enough",
+        "per_model": per_model,
+    }
+    (live_dir / "answers_scored.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in recs), encoding="utf-8"
+    )
+    (live_dir / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(json.dumps(report, indent=2))
 
 
 # ----------------------------------------------------------------------------------- score
@@ -553,16 +908,8 @@ def correct(answer: float | None, truth: float, kind: str) -> bool:
 
 
 def tokens(rec: dict[str, Any]) -> int:
-    u = rec.get("usage") or {}
-    return sum(
-        int(u.get(k) or 0)
-        for k in (
-            "input_tokens",
-            "cache_creation_input_tokens",
-            "cache_read_input_tokens",
-            "output_tokens",
-        )
-    )
+    t = rec.get("tokens") or {}
+    return int(t.get("input") or 0) + int(t.get("output") or 0)
 
 
 def summarize(questions: dict[str, dict], recs: list[dict[str, Any]]) -> dict[str, Any]:
@@ -578,7 +925,7 @@ def summarize(questions: dict[str, dict], recs: list[dict[str, Any]]) -> dict[st
         for r in recs
     )
     tok = sum(tokens(r) for r in recs)
-    cost = sum(float(r.get("cost_usd") or 0.0) for r in recs)
+    costs = [r.get("cost_usd") for r in recs]
     return {
         "n": n,
         "fidelity": fid / n if n else 0.0,
@@ -588,8 +935,14 @@ def summarize(questions: dict[str, dict], recs: list[dict[str, Any]]) -> dict[st
         "tokens_total": tok,
         "tokens_per_question": tok / n if n else 0.0,
         "tokens_per_correct_gt": tok / acc if acc else None,
-        "cost_usd": round(cost, 4),
+        "cost_usd": None if any(c is None for c in costs) else round(sum(costs), 4),
+        "cost_per_correct_gt": (
+            None if any(c is None for c in costs) or not acc else round(sum(costs) / acc, 4)
+        ),
         "unanswered": sum(r.get("answer") is None for r in recs),
+        "errors": sum(bool(r.get("error") or r.get("is_error")) for r in recs),
+        "shell_calls_in_mcp_arm": sum(r.get("shell_calls", 0) for r in recs if r["arm"] == "mcp"),
+        "median_wall_s": float(np.median([r.get("wall_s") or 0 for r in recs])) if recs else 0.0,
     }
 
 
@@ -602,54 +955,59 @@ def cmd_score(args: argparse.Namespace) -> None:
             for line in (work / "questions.jsonl").read_text(encoding="utf-8").splitlines()
         )
     }
-    arms: dict[str, list[dict[str, Any]]] = {}
-    for arm in ("cli", "mcp", "vlm"):
-        path = work / f"answers_{arm}.jsonl"
-        if path.is_file():
-            arms[arm] = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for path in sorted((work / "answers").glob("*.jsonl")):
+        groups[path.stem] = [
+            json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()
+        ]
     report: dict[str, Any] = {
         "questions": len(questions),
-        "arms": {a: summarize(questions, r) for a, r in arms.items()},
+        "runs": {k: summarize(questions, v) for k, v in groups.items()},
     }
-    if "vlm" in arms:  # token case on the matched subset only
-        subset = {r["id"] for r in arms["vlm"]}
-        report["matched_subset"] = {
-            a: summarize(questions, [r for r in recs if r["id"] in subset])
-            for a, recs in arms.items()
-        }
+    subset = {
+        q
+        for q in questions
+        if questions[q]["kind"] in VLM_KINDS and (q.endswith(":all") or q.endswith("peak_people"))
+    }
+    report["matched_subset"] = {
+        k: summarize(questions, [r for r in v if r["id"] in subset]) for k, v in groups.items()
+    }
     report["gates"] = gates(report)
     (work / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
-    print(json.dumps(report, indent=2))
+    print(json.dumps({"runs": report["runs"], "gates": report["gates"]}, indent=2))
 
 
 def gates(report: dict[str, Any]) -> dict[str, Any]:
-    """The plan's pre-registered gates (plan-v3.md, S5 v0)."""
-    a, b = report["arms"].get("cli"), report["arms"].get("mcp")
+    """The plan's pre-registered gates (plan-v3.md, S5 v0), per agent and model."""
     out: dict[str, Any] = {}
-    if a and b:
-        best = max(a["fidelity"], b["fidelity"])
-        out["usability"] = "pass" if best >= 0.8 else ("fix tools first" if best < 0.6 else "fail")
-        cheaper = (
-            b["tokens_per_question"] <= 0.5 * a["tokens_per_question"]
-            and b["fidelity"] >= a["fidelity"]
-        )
-        out["mcp_investment"] = (
-            "pass" if b["fidelity"] >= a["fidelity"] - 0.05 or cheaper else "shift to CLI + skill"
-        )
-    m = report.get("matched_subset", {})
-    if (
-        "mcp" in m
-        and "vlm" in m
-        and m["mcp"]["tokens_per_correct_gt"]
-        and m["vlm"]["tokens_per_correct_gt"]
-    ):
-        ratio = m["mcp"]["tokens_per_correct_gt"] / m["vlm"]["tokens_per_correct_gt"]
-        out["token_case"] = {
-            "mcp_over_vlm": round(ratio, 4),
-            "result": "pass" if ratio <= 0.1 else "fail",
-        }
-    elif "vlm" in m:
-        out["token_case"] = "undefined: an arm had no correct answers on the matched subset"
+    runs, matched = report["runs"], report["matched_subset"]
+    models = {k.split("__", 1)[1] for k in runs}
+    for m in sorted(models):
+        a, b, v = runs.get(f"cli__{m}"), runs.get(f"mcp__{m}"), matched.get(f"vlm__{m}")
+        g: dict[str, Any] = {}
+        if a and b:
+            best = max(a["fidelity"], b["fidelity"])
+            g["usability"] = (
+                "pass" if best >= 0.8 else ("fix tools first" if best < 0.6 else "fail")
+            )
+            cheaper = (
+                b["tokens_per_question"] <= 0.5 * a["tokens_per_question"]
+                and b["fidelity"] >= a["fidelity"]
+            )
+            g["mcp_investment"] = (
+                "pass" if b["fidelity"] >= a["fidelity"] - 0.05 or cheaper else "shift to CLI"
+            )
+        mb = matched.get(f"mcp__{m}")
+        if mb and v:
+            if mb["tokens_per_correct_gt"] and v["tokens_per_correct_gt"]:
+                ratio = mb["tokens_per_correct_gt"] / v["tokens_per_correct_gt"]
+                g["token_case"] = {
+                    "mcp_over_vlm": round(ratio, 4),
+                    "result": "pass" if ratio <= 0.1 else "fail",
+                }
+            else:
+                g["token_case"] = "undefined: no correct answers in one arm on the matched subset"
+        out[m] = g
     return out
 
 
@@ -671,7 +1029,10 @@ def main() -> None:
     p.set_defaults(func=cmd_prepare)
     p = sub.add_parser("ask")
     p.add_argument("--arm", required=True, choices=("cli", "mcp", "vlm"))
+    p.add_argument("--agent", default="claude", choices=("claude", "codex"))
     p.add_argument("--model", default="claude-opus-5-5")
+    p.add_argument("--effort", default="", help="Codex reasoning effort; empty = model default")
+    p.add_argument("--only", nargs="*", default=[], help="question ids to ask")
     p.add_argument("--jobs", type=int, default=4)
     p.add_argument("--limit", type=int, default=0)
     p.add_argument("--max-turns", type=int, default=30)
@@ -680,6 +1041,26 @@ def main() -> None:
         "--dry-run", action="store_true", help="print one command and prompt, call nothing"
     )
     p.set_defaults(func=cmd_ask)
+    p = sub.add_parser("live", help="virtual camera: replay clips live and ask mid-run")
+    p.add_argument("--data-root", type=Path, default=DATA_ROOT)
+    p.add_argument("--clips", nargs="+", default=list(LIVE_CLIPS), choices=list(LIVE_CLIPS))
+    p.add_argument(
+        "--models",
+        nargs="+",
+        default=[
+            "claude:claude-opus-5-5",
+            "claude:claude-sonnet-5-5",
+            "claude:claude-haiku-5-5",
+            "codex:gpt-6.2-astra",
+        ],
+        help="agent:model pairs asked the same live questions at the same moment",
+    )
+    p.add_argument("--model-preset", default="dfine-m-amodal")
+    p.add_argument("--threshold", type=float, default=0.55)
+    p.add_argument("--device", default="coreml")
+    p.add_argument("--max-turns", type=int, default=30)
+    p.add_argument("--timeout-s", type=float, default=600.0)
+    p.set_defaults(func=cmd_live)
     p = sub.add_parser("score")
     p.set_defaults(func=cmd_score)
     args = parser.parse_args()
