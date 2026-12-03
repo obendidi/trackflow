@@ -119,7 +119,7 @@ def run(
         typer.Option(
             "--vlm",
             help="Vision-language model for --query and `trackflow search`: none, clip, siglip, "
-            "siglip2, embeddinggemma (needs the [transformers] extra) (default: clip when --query "
+            "siglip2, embeddinggemma (needs the \\[transformers] extra) (default: clip when --query "
             "is set, else none).",
         ),
     ] = None,
@@ -135,7 +135,7 @@ def run(
         str,
         typer.Option(
             "--mask-fallback",
-            help="Optional Apache-2.0 mask model for ambiguous occlusion windows (needs [sam2] extra): "
+            help="Optional Apache-2.0 mask model for ambiguous occlusion windows (needs \\[sam2] extra): "
             "none, sam2.1-tiny, edgetam, sam2.1-small, sam2.1-base-plus, sam2.1-large.",
         ),
     ] = "none",
@@ -211,7 +211,7 @@ def run(
         list[str] | None,
         typer.Option(
             "--line",
-            help="Count tracks crossing a line in image pixels: [name=]x1,y1,x2,y2. "
+            help="Count tracks crossing a line in image pixels: \\[name=]x1,y1,x2,y2. "
             "Crossings to the right of the direction from the first point to the second count "
             "as in. Repeat for more lines.",
         ),
@@ -686,7 +686,7 @@ def models(
     console.print(vlm_table)
 
     mask_table = Table(
-        title="Selective Mask Fallback Models (--mask-fallback, optional [sam2] extra)"
+        title="Selective Mask Fallback Models (--mask-fallback, optional \\[sam2] extra)"
     )
     mask_table.add_column("Preset", style="bold cyan")
     mask_table.add_column("Architecture")
@@ -805,7 +805,7 @@ def multi(
         list[str] | None,
         typer.Option(
             "--world-line",
-            help="Deduplicated counting line in floorplan meters: [name=]x1,y1,x2,y2.",
+            help="Deduplicated counting line in floorplan meters: \\[name=]x1,y1,x2,y2.",
         ),
     ] = None,
     roll_seconds: Annotated[
@@ -899,7 +899,7 @@ def mcp(
         ),
     ] = False,
 ) -> None:
-    """Start the local Trackflow MCP stdio server (needs the optional [mcp] extra)."""
+    """Start the local Trackflow MCP stdio server (needs the optional \\[mcp] extra)."""
     with _user_errors():
         from trackflow.mcp_server import serve_mcp
 

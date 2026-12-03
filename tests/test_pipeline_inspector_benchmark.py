@@ -186,6 +186,30 @@ def test_end_to_end_pipeline_inspector_and_benchmark(tmp_path: Path) -> None:
     assert Path(bench["split_screen_video"]).is_file()
 
 
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        (["run", "--help"], ["[name=]x1,y1,x2,y2", "[transformers]", "[sam2]"]),
+        (["multi", "--help"], ["[name=]x1,y1,x2,y2"]),
+        (["mcp", "--help"], ["[mcp]"]),
+        (["models"], ["[sam2]"]),
+    ],
+)
+def test_cli_help_keeps_literal_brackets(
+    args: list[str], expected: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import re
+
+    # Wide fixed width so long tokens like "[name=]x1,y1,x2,y2" are not folded.
+    monkeypatch.setattr("typer.rich_utils.MAX_WIDTH", 240)
+    monkeypatch.setenv("COLUMNS", "240")
+    res = CliRunner().invoke(app, args, env={"NO_COLOR": "1", "FORCE_COLOR": "0"})
+    assert res.exit_code == 0, res.output
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", res.output)
+    for text in expected:
+        assert text in plain, f"{text!r} missing from `trackflow {' '.join(args)}`"
+
+
 def test_cli_smoke_commands(tmp_path: Path, monkeypatch) -> None:
     runner = CliRunner()
     for args in (["--help"], ["models"], ["info"], ["version"]):
