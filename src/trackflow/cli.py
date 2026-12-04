@@ -265,6 +265,14 @@ def run(
             help="Maximum closed segments to retain on disk in rolling mode (oldest evicted).",
         ),
     ] = None,
+    camera_id: Annotated[
+        str | None,
+        typer.Option(
+            "--camera-id",
+            help="Stable camera name for stream and --roll-seconds runs, kept across restarts "
+            "(default: the output folder name).",
+        ),
+    ] = None,
     read_timeout: Annotated[
         float,
         typer.Option(
@@ -356,6 +364,7 @@ def run(
                 max_segments=max_segments,
                 reconnect=reconnect,
                 read_timeout_s=read_timeout,
+                camera_id=camera_id,
             )
 
     table = Table(title="Run Summary", show_header=False, box=None)

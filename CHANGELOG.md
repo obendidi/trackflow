@@ -4,6 +4,12 @@ Notable changes in each release. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+### Added
+
+- Stream and `--roll-seconds` runs keep `status.json` in the run folder current about once a second: whether the camera is online, people in view by class, line totals since the run started, and recent FPS. It also updates while the camera sends no frames, so a stalled camera shows offline within about 2 s. When the run ends, it records why: `stopped`, `source_ended`, `limit`, or `error`.
+- `manifest.json` and `status.json` record `closed_through_utc`: every row and event before that time is in a closed segment and won't change, so a query below it gives the same answer every time. It advances even when nobody is in view. Rolling events now carry `wall_time_utc`. Stream events (`stream_disconnected`, `stream_reconnected`, `stream_resolution_changed`) take the time of the frame that delivered them, and keep their own time in `occurred_utc`.
+- `--camera-id` for `trackflow run` (`run(camera_id=...)`) names the camera in `manifest.json` and `status.json`, so the run folders written by each restart can be grouped. It defaults to the output folder name.
+
 ## [0.9.0] - 2026-12-04
 
 ### Added

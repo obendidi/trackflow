@@ -31,6 +31,7 @@ STREAM_PARQUET_SCHEMA = pa.schema(
 )
 
 MANIFEST_SCHEMA = "trackflow.manifest.v1"
+STATUS_SCHEMA = "trackflow.status.v1"
 
 
 def _utc_now() -> datetime:
@@ -291,6 +292,9 @@ class StreamSupervisor:
         self._eof = False
         self._error: BaseException | None = None
         self._health = StreamHealth()
+        # Why the reader stopped: ``error``, ``stopped``, ``limit`` (max frames or duration), or
+        # ``source_ended``. Set before the queue reports end of stream.
+        self.end_reason: str | None = None
         self._thread: threading.Thread | None = None
         self._start_mono = 0.0
         self._prev_delivered_mono: float | None = None
@@ -644,6 +648,17 @@ class StreamSupervisor:
         finally:
             with self._cond:
                 self._health.connected = False
+                if self._error is not None:
+                    self.end_reason = "error"
+                elif self._should_stop():
+                    self.end_reason = "stopped"
+                elif (self.max_frames is not None and frame_idx >= self.max_frames) or (
+                    self.max_duration_s is not None
+                    and time.monotonic() - self._start_mono >= self.max_duration_s
+                ):
+                    self.end_reason = "limit"
+                else:
+                    self.end_reason = "source_ended"
                 self._eof = True
                 self._cond.notify_all()
 
@@ -752,6 +767,10 @@ class RollingObservationWriter:
         self.total_rows_written = 0
         self.segments_rotated = 0
         self._closed = False
+        # Every row and event with ``wall_time_utc`` before ``closed_through_utc`` is in a closed
+        # segment. ``_complete_through`` is the newest frame whose output has all been appended.
+        self._complete_through: datetime | None = None
+        self.closed_through_utc: datetime | None = None
         self.write_manifest(live=True)
 
     def discard_if_empty(self) -> None:
@@ -772,6 +791,13 @@ class RollingObservationWriter:
         (self.out_dir / "manifest.json").unlink(missing_ok=True)
         with contextlib.suppress(OSError):
             self.segments_dir.rmdir()
+
+    def mark_complete(self, wall_time_utc: datetime | None) -> None:
+        """Record that every row and event of frames up to ``wall_time_utc`` has been appended."""
+        if wall_time_utc is not None and (
+            self._complete_through is None or wall_time_utc > self._complete_through
+        ):
+            self._complete_through = wall_time_utc
 
     def append_track(self, record: dict[str, Any]) -> bool:
         """Buffer one observation row; returns ``True`` if this call triggered a segment roll."""
@@ -822,14 +848,24 @@ class RollingObservationWriter:
         has_data = bool(
             self._track_rows or self._events_buf or self._aliases_buf or self._cards_buf
         )
-        if not has_data:
-            return False
         due = (
             force
             or len(self._track_rows) >= self.roll_rows
             or (now - self._seg_start_mono) >= self.roll_seconds
         )
         if not due:
+            return False
+        if not has_data:
+            # A camera with nobody in view writes no segment, but its watermark still advances.
+            if self._complete_through != self.closed_through_utc:
+                self._seg_start_mono = now
+                self.closed_through_utc = self._complete_through
+                self.write_manifest(
+                    live=not self._closed,
+                    health=health,
+                    line_counts=line_counts,
+                    zone_dwell_totals_s=zone_dwell_totals_s,
+                )
             return False
         self._flush_segment(
             health=health,
@@ -894,6 +930,7 @@ class RollingObservationWriter:
             to_unlink.extend(self._collect_evictions(self._closed_cards))
 
         self.segments_rotated += 1
+        self.closed_through_utc = self._complete_through
         # Publish the updated manifest BEFORE unlinking evicted segments so live readers never race.
         self.write_manifest(
             live=live,
@@ -922,6 +959,9 @@ class RollingObservationWriter:
             "updated_wall_time_utc": _utc_iso(),
             "total_rows_written": self.total_rows_written,
             "segments_rotated": self.segments_rotated,
+            "closed_through_utc": (
+                None if self.closed_through_utc is None else _utc_iso(self.closed_through_utc)
+            ),
             "segments": {
                 self.table_prefix: list(self._closed_tracks),
                 "events": list(self._closed_events),
@@ -959,6 +999,7 @@ class RollingObservationWriter:
                 zone_dwell_totals_s=zone_dwell_totals_s,
                 live=False,
             )
+        self.closed_through_utc = self._complete_through
         return self.write_manifest(
             live=False,
             health=health,
@@ -967,12 +1008,126 @@ class RollingObservationWriter:
         )
 
 
+class LiveStatusWriter:
+    """Rewrites ``<run>/status.json`` so agents can poll a running camera.
+
+    Writes at most once per ``interval_s``, right away when ``online`` changes, and once more when
+    the run ends. A ``running`` status whose ``updated_utc`` stops moving means the process died
+    or hung.
+    """
+
+    def __init__(
+        self,
+        out_dir: str | Path,
+        *,
+        camera_id: str,
+        start_wall_time_utc: str,
+        interval_s: float = 1.0,
+    ) -> None:
+        self.path = Path(out_dir) / "status.json"
+        self.camera_id = camera_id
+        self.start_wall_time_utc = start_wall_time_utc
+        self.interval_s = float(interval_s)
+        self._last_write_mono: float | None = None
+        self._last_online: bool | None = None
+
+    def update(
+        self,
+        *,
+        online: bool,
+        last_frame_utc: datetime | None,
+        frame_age_s: float | None,
+        fps: float | None,
+        in_view: dict[str, int] | None,
+        line_totals: dict[str, dict[str, int]],
+        closed_through_utc: datetime | None,
+    ) -> None:
+        now = time.monotonic()
+        if (
+            online == self._last_online
+            and self._last_write_mono is not None
+            and now - self._last_write_mono < self.interval_s
+        ):
+            return
+        self._write(
+            state="running",
+            end_reason=None,
+            online=online,
+            last_frame_utc=last_frame_utc,
+            frame_age_s=frame_age_s,
+            fps=fps,
+            in_view=in_view if online else None,
+            line_totals=line_totals,
+            closed_through_utc=closed_through_utc,
+        )
+        self._last_write_mono = now
+        self._last_online = online
+
+    def end(
+        self,
+        *,
+        reason: str,
+        last_frame_utc: datetime | None,
+        line_totals: dict[str, dict[str, int]],
+        closed_through_utc: datetime | None,
+    ) -> None:
+        self._write(
+            state="ended",
+            end_reason=reason,
+            online=False,
+            last_frame_utc=last_frame_utc,
+            frame_age_s=None,
+            fps=None,
+            in_view=None,
+            line_totals=line_totals,
+            closed_through_utc=closed_through_utc,
+        )
+
+    def discard(self) -> None:
+        """Remove ``status.json`` of a run that failed before its first frame."""
+        self.path.unlink(missing_ok=True)
+
+    def _write(
+        self,
+        *,
+        state: str,
+        end_reason: str | None,
+        online: bool,
+        last_frame_utc: datetime | None,
+        frame_age_s: float | None,
+        fps: float | None,
+        in_view: dict[str, int] | None,
+        line_totals: dict[str, dict[str, int]],
+        closed_through_utc: datetime | None,
+    ) -> None:
+        payload = {
+            "schema": STATUS_SCHEMA,
+            "camera_id": self.camera_id,
+            "start_wall_time_utc": self.start_wall_time_utc,
+            "state": state,
+            "end_reason": end_reason,
+            "online": bool(online),
+            "last_frame_utc": None if last_frame_utc is None else _utc_iso(last_frame_utc),
+            "frame_age_s": None if frame_age_s is None else round(float(frame_age_s), 3),
+            "fps": None if fps is None else round(float(fps), 2),
+            "in_view": in_view,
+            "line_totals": {k: dict(v) for k, v in line_totals.items()},
+            "closed_through_utc": (
+                None if closed_through_utc is None else _utc_iso(closed_through_utc)
+            ),
+            "updated_utc": _utc_iso(),
+        }
+        _atomic_write_text(self.path, json.dumps(payload, indent=2))
+
+
 __all__ = [
     "CaptureFactory",
     "CaptureHandle",
+    "LiveStatusWriter",
     "MANIFEST_SCHEMA",
     "OpenCvCaptureHandle",
     "RollingObservationWriter",
+    "STATUS_SCHEMA",
     "STREAM_PARQUET_SCHEMA",
     "StreamFrame",
     "StreamHealth",

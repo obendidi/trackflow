@@ -2507,6 +2507,9 @@ class StreamingPostprocessor:
         self._track_last_frame: dict[int, int] = {}
         self._reid_prior: tuple[float, float, float] | None = None
 
+        # Wall time of the newest pushed frame whose records are final, including frames with
+        # no records.
+        self.committed_through_utc: datetime | None = None
         self.total_committed_rows: int = 0
         self.total_interpolated_rows: int = 0
         self.total_windows_run: int = 0
@@ -2608,6 +2611,11 @@ class StreamingPostprocessor:
     def _commit_up_to(self, commit_cutoff: int) -> list[dict[str, Any]]:
         if not self._frames:
             return []
+        for bf in self._frames:
+            if bf.frame_idx > commit_cutoff:
+                break
+            if bf.wall_time_utc is not None:
+                self.committed_through_utc = bf.wall_time_utc
         f_min = self._frames[0].frame_idx
         f_max = self._frames[-1].frame_idx
         win_len = f_max - f_min + 1

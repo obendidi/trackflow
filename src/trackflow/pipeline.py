@@ -11,8 +11,9 @@ import tempfile
 import threading
 import time
 import warnings
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
+from datetime import datetime
 from itertools import count
 from pathlib import Path
 from typing import Any, Literal
@@ -45,8 +46,10 @@ from trackflow.sinks import ObservationWriter, draw_tracks, write_run_report
 from trackflow.streaming import (
     STREAM_PARQUET_SCHEMA,
     CaptureFactory,
+    LiveStatusWriter,
     OpenCvCaptureHandle,
     RollingObservationWriter,
+    StreamHealth,
     StreamSupervisor,
     _utc_iso,
     redact_source,
@@ -1119,6 +1122,7 @@ class TrackflowPipeline:
         max_gap_s: float,
         max_duration_s: float | None,
         capture_factory: CaptureFactory | None,
+        camera_id: str | None,
     ) -> RunSummary:
         """Execute resilient 24/7 supervised tracking with optional atomic rolling segments."""
         stride = skip + 1
@@ -1129,6 +1133,7 @@ class TrackflowPipeline:
         with contextlib.ExitStack() as stack:
             out_dir = stack.enter_context(_run_directory(output_dir))
             stop = stack.enter_context(_stop_on_interrupt())
+            camera_id = camera_id or out_dir.name
 
             # Validate/initialize rolling output BEFORE starting capture so a non-empty
             # directory fails fast.
@@ -1143,6 +1148,7 @@ class TrackflowPipeline:
                     source=_source_label(source),
                     anonymize_mode=self.anonymize_mode,
                     extra_manifest={
+                        "camera_id": camera_id,
                         "model": self.model_name,
                         "tracker": self.tracker_name,
                         "frame_stride": stride,
@@ -1313,8 +1319,16 @@ class TrackflowPipeline:
                             )
                         )
                     if counter is not None:
+                        f_wall = f_rows[0].get("wall_time_utc")
                         for ev in counter.update(f_tracks, f_ts):
-                            ev_full = {"frame_idx": f_i, "timestamp_s": round(f_ts, 3), **ev}
+                            ev_full = {
+                                "frame_idx": f_i,
+                                "timestamp_s": round(f_ts, 3),
+                                "wall_time_utc": (
+                                    _utc_iso(f_wall) if isinstance(f_wall, datetime) else f_wall
+                                ),
+                                **ev,
+                            }
                             recent_events.append(ev_full)
                             if rolling is not None:
                                 rolling.append_event(ev_full)
@@ -1383,10 +1397,78 @@ class TrackflowPipeline:
             last_processed_gen: int | None = None
             delivered_pp_frame = 0
 
+            status = LiveStatusWriter(
+                out_dir, camera_id=camera_id, start_wall_time_utc=start_wall_utc
+            )
+            last_frame_utc: datetime | None = None
+            in_view: dict[str, int] = {}
+            frame_times: deque[float] = deque()  # monotonic times of frames processed in 10 s
+            t_status_start = time.monotonic()
+            user_quit = False
+
+            def _end_status_on_error(exc_type: Any, *_: Any) -> None:
+                if exc_type is None:
+                    return
+                if processed == 0:
+                    status.discard()
+                    return
+                status.end(
+                    reason="stopped" if issubclass(exc_type, KeyboardInterrupt) else "error",
+                    last_frame_utc=last_frame_utc,
+                    line_totals=counter.counts if counter else {},
+                    closed_through_utc=rolling.closed_through_utc if rolling else None,
+                )
+
+            stack.push(_end_status_on_error)
+
+            def _roll_if_due(health: StreamHealth) -> None:
+                if rolling is None or card_index is None:
+                    return
+                if rolling.maybe_rotate(
+                    health=health.to_dict(),
+                    line_counts=counter.counts if counter else {},
+                    zone_dwell_totals_s=dict(floorplan.zone_dwell_totals_s) if floorplan else {},
+                ):
+                    if save_video:
+                        _close_video()
+                    card_index.save_json(
+                        out_dir / "track_cards.json",
+                        reid_backend=self.reid_backend,
+                        vlm_backend=self.vlm_backend,
+                    )
+
+            def _refresh_live_status() -> None:
+                health = supervisor.health()
+                _roll_if_due(health)
+                now = time.monotonic()
+                while frame_times and frame_times[0] < now - 10.0:
+                    frame_times.popleft()
+                age = (
+                    None
+                    if health.last_frame_monotonic_s is None
+                    else now - health.last_frame_monotonic_s
+                )
+                status.update(
+                    online=health.connected and age is not None and age <= max_gap_s,
+                    last_frame_utc=last_frame_utc,
+                    frame_age_s=age,
+                    fps=len(frame_times) / min(10.0, max(now - t_status_start, 1e-3)),
+                    in_view=in_view,
+                    line_totals=counter.counts if counter else {},
+                    closed_through_utc=rolling.closed_through_utc if rolling else None,
+                )
+
+            _refresh_live_status()
             try:
-                for sf in supervisor:
-                    if stop.is_set():
+                while True:
+                    # A bounded wait keeps status fresh while the camera sends nothing.
+                    kind, sf = supervisor.get(timeout_s=1.0)
+                    if stop.is_set() or kind == "eof":
                         break
+                    if kind == "timeout":
+                        _refresh_live_status()
+                        continue
+                    assert sf is not None
                     seen_frames += 1
                     # Latch epoch resets & forward supervisor lifecycle events BEFORE frame skipping
                     # so `skip > 0` never discards a reconnect/resize epoch boundary.
@@ -1395,11 +1477,17 @@ class TrackflowPipeline:
                     ):
                         pending_epoch_reset = True
                     for sup_ev in sf.events:
+                        # Stamped with the delivering frame's time, not when the event happened: a
+                        # dropped frame's events ride on a later frame, and the watermark may
+                        # already be past the event's own time.
                         ev_full = {
                             "frame_idx": sf.frame_idx,
                             "timestamp_s": round(sf.timestamp_s, 3),
                             **sup_ev,
+                            "wall_time_utc": _utc_iso(sf.wall_time_utc),
                         }
+                        if "wall_time_utc" in sup_ev:
+                            ev_full["occurred_utc"] = sup_ev["wall_time_utc"]
                         recent_events.append(ev_full)
                         if rolling is not None:
                             rolling.append_event(ev_full)
@@ -1498,6 +1586,7 @@ class TrackflowPipeline:
                         ev_full = {
                             "frame_idx": sf.frame_idx,
                             "timestamp_s": round(sf.timestamp_s, 3),
+                            "wall_time_utc": _utc_iso(sf.wall_time_utc),
                             **ev,
                         }
                         recent_events.append(ev_full)
@@ -1609,21 +1698,17 @@ class TrackflowPipeline:
                                 rolling.append_retired_cards(
                                     [c.to_dict(include_embedding=True) for c in evicted]
                                 )
-                            assert rolling is not None
-                            if rolling.maybe_rotate(
-                                health=supervisor.health().to_dict(),
-                                line_counts=counter.counts if counter else {},
-                                zone_dwell_totals_s=(
-                                    dict(floorplan.zone_dwell_totals_s) if floorplan else {}
-                                ),
-                            ):
-                                if save_video:
-                                    _close_video()
-                                card_index.save_json(
-                                    out_dir / "track_cards.json",
-                                    reid_backend=self.reid_backend,
-                                    vlm_backend=self.vlm_backend,
-                                )
+
+                    if rolling is not None:
+                        rolling.mark_complete(
+                            stream_pp.committed_through_utc
+                            if stream_pp is not None
+                            else sf.wall_time_utc
+                        )
+                    last_frame_utc = sf.wall_time_utc
+                    in_view = dict(Counter(tr.class_name for tr in tracks))
+                    frame_times.append(time.monotonic())
+                    _refresh_live_status()
 
                     elapsed_now = max(time.perf_counter() - t_start, 1e-6)
                     live_fps = processed / elapsed_now
@@ -1663,6 +1748,7 @@ class TrackflowPipeline:
                             try:
                                 cv2.imshow("Trackflow", rendered)
                                 if cv2.waitKey(1) & 0xFF == ord("q"):
+                                    user_quit = True
                                     break
                             except cv2.error:
                                 display = False
@@ -1682,6 +1768,8 @@ class TrackflowPipeline:
 
             if stream_pp is not None:
                 _emit_finalized(stream_pp.flush())
+                if rolling is not None:
+                    rolling.mark_complete(stream_pp.committed_through_utc)
 
             assert tracker is not None and card_index is not None
             writer_stack.close()
@@ -1699,6 +1787,17 @@ class TrackflowPipeline:
                 output_files["manifest"] = str(manifest_path)
             elif save_video and (out_dir / "annotated.mp4").is_file():
                 output_files["video"] = str(out_dir / "annotated.mp4")
+            status.end(
+                reason=(
+                    "stopped"
+                    if stop.is_set() or user_quit
+                    else (supervisor.end_reason or "source_ended")
+                ),
+                last_frame_utc=last_frame_utc,
+                line_totals=counter.counts if counter else {},
+                closed_through_utc=rolling.closed_through_utc if rolling is not None else None,
+            )
+            output_files["status"] = str(status.path)
 
             cards_path = out_dir / "track_cards.json"
             card_index.save_json(
@@ -1803,11 +1902,16 @@ class TrackflowPipeline:
         max_gap_s: float = 2.0,
         max_duration_s: float | None = None,
         capture_factory: CaptureFactory | None = None,
+        camera_id: str | None = None,
     ) -> RunSummary:
         """Execute tracking on ``source`` and write requested artifacts into ``output_dir``.
 
         Ctrl-C stops reading frames and still writes every artifact for the frames processed so
         far, which is how a camera or stream run ends. A second Ctrl-C aborts.
+
+        Stream and ``roll_seconds`` runs also keep ``status.json`` current for agents. They are
+        tagged with ``camera_id`` (default: the output folder name), so a restarted camera keeps
+        its id across run folders.
         """
         if skip < 0 or (max_frames is not None and max_frames < 1):
             raise ValueError("skip must be nonnegative and max_frames must be positive.")
@@ -1820,12 +1924,17 @@ class TrackflowPipeline:
         if unknown:
             raise ValueError(f"Unknown export format(s): {', '.join(sorted(unknown))}")
 
-        if (
+        supervised = (
             self.postprocess_mode == "stream"
             or roll_seconds is not None
             or capture_factory is not None
             or _is_stream_url(source)
-        ):
+        )
+        if camera_id is not None and not supervised:
+            raise ValueError("--camera-id needs a stream URL or --roll-seconds.")
+        if camera_id is not None and not camera_id.strip():
+            raise ValueError("--camera-id must not be empty.")
+        if supervised:
             return self._run_supervised(
                 source,
                 output_dir=output_dir,
@@ -1844,6 +1953,7 @@ class TrackflowPipeline:
                 max_gap_s=max_gap_s,
                 max_duration_s=max_duration_s,
                 capture_factory=capture_factory,
+                camera_id=camera_id,
             )
         stride = skip + 1
         with contextlib.ExitStack() as stack:
