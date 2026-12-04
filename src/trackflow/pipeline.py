@@ -39,6 +39,7 @@ from trackflow.reid import (
     VlmBackend,
     VlmEmbedder,
     create_vlm_embedder,
+    reid_subset,
 )
 from trackflow.sinks import ObservationWriter, draw_tracks, write_run_report
 from trackflow.streaming import (
@@ -753,7 +754,14 @@ class TrackflowPipeline:
         *,
         record_floorplan: bool = False,
         id_offset: int = 0,
+        reid_rotation: int | None = None,
     ) -> tuple[FrameResult, list[Detection], list[int]]:
+        """Detect, embed, and track one frame.
+
+        ``reid_rotation`` is set on live sources only (the count of frames processed so far): it
+        caps Re-ID at ``REID_CROPS_PER_FRAME`` crops and picks which subset to embed. ``None``
+        embeds every eligible person.
+        """
         start = time.perf_counter()
         raw = self.detector.detect(frame)
         detected = time.perf_counter()
@@ -767,6 +775,8 @@ class TrackflowPipeline:
             people = [
                 d for d in targets if d.confidence >= min_conf and d.class_name.lower() == "person"
             ]
+            if reid_rotation is not None:
+                people = [people[i] for i in reid_subset(len(people), reid_rotation)]
             for det, emb in zip(
                 people,
                 self.reid_embedder.encode_images([_crop(frame, d.bbox) for d in people]),
@@ -1472,6 +1482,7 @@ class TrackflowPipeline:
                         mask_resolver,
                         record_floorplan=not use_stream_pp,
                         id_offset=id_offset,
+                        reid_rotation=processed if supervisor.is_live else None,
                     )
                     for rid in raw_track_ids:
                         local_id = rid - id_offset

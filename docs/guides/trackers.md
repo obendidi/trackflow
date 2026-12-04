@@ -38,7 +38,7 @@ To add appearance matching on top of motion matching, pass `--reid osnet` with `
 trackflow run crowd.mp4 --tracker nltrack --reid osnet
 ```
 
-`osnet` extracts 512-dimensional person embeddings (`OSNet-AIN x1.0`, ~9 MB) for every detected person box. It reduces ID switches after crossings, at the cost of running one extra ONNX model per frame. If you want cross-exit re-linking after a person leaves the frame completely and walks back in later, add `--reid-merge` (see [Text Search & Re-ID](search.md#cross-exit-re-identification-reid-merge)).
+`osnet` extracts 512-dimensional person embeddings (`OSNet-AIN x1.0`, ~9 MB) for every detected person box. When `trackflow run` reads a live camera or stream, it embeds at most 48 people per frame, a different subset each frame, so dense crowds keep up with the source. It reduces ID switches after crossings, at the cost of running one extra ONNX model per frame. If you want cross-exit re-linking after a person leaves the frame completely and walks back in later, add `--reid-merge` (see [Text Search & Re-ID](search.md#cross-exit-re-identification-reid-merge)).
 
 ## Tuning thresholds and parameters
 
