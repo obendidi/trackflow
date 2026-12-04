@@ -7,7 +7,7 @@
 - PyPI: https://pypi.org/project/trackflow-python/
 - Browser Studio (WebGPU + Rust-WASM, zero upload): https://obendidi.github.io/trackflow/ — runs `dfine-s-person`, `dfine-s-crowd`, `rfdetr-nano`, `dfine-n`, `rtdetr-v2-r18` with Trackflow's shared Rust-WASM `NLTrack` / `ByteTrack` core, offline `--postprocess`, canvas counting lines, privacy anonymization, and local JSONL/CSV/MOT/video export.
 - Coding-agent skills (`npx skills add obendidi/trackflow`): https://skills.sh/obendidi/trackflow
-- MCP server for agents (`uvx --from "trackflow-python[mcp]" trackflow mcp /path/to/runs`; tools `list_runs`, `query_line_counts`, `query_dwell`, `query_sql`, `search_tracks`, `export_clip`): https://obendidi.github.io/trackflow/docs/guides/agents/
+- MCP server for agents (`uvx --from "trackflow-python[mcp]" trackflow mcp /path/to/runs`; tools `list_runs`, `live_status`, `query_line_counts`, `query_dwell`, `query_sql`, `search_tracks`, `export_clip`): https://obendidi.github.io/trackflow/docs/guides/agents/
 
 ## Quickstart
 

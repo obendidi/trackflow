@@ -371,12 +371,13 @@ def test_mcp_query_retries_on_concurrent_rolling_eviction(
     assert [r["frame_idx"] for r in res["rows"]] == [2, 3]
 
 
-def test_mcp_fastmcp_server_registers_all_6_tools_and_cli_help(tmp_path: Path) -> None:
+def test_mcp_fastmcp_server_registers_all_tools_and_cli_help(tmp_path: Path) -> None:
     pytest.importorskip("mcp")
     server = create_mcp_server(tmp_path)
     tool_names = {t.name for t in server._tool_manager.list_tools()}
     assert tool_names == {
         "list_runs",
+        "live_status",
         "query_dwell",
         "query_line_counts",
         "query_sql",
