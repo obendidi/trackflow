@@ -14,10 +14,12 @@ For a camera that runs all day, roll the output into segments so the agent can r
 
 ```bash
 trackflow run "$DOOR_CAMERA_URL" --line "door=640,300,640,720" \
-  --roll-seconds 60 --max-segments 1440
+  --roll-seconds 60 --max-segments 1440 --camera-id door
 ```
 
-`--roll-seconds 60` closes a segment every minute, and `--max-segments 1440` keeps the last 24 hours on disk. Without `-o`, each start writes a fresh `runs/run-N` folder, so a restarted process never collides with the previous run (an `-o` folder must be empty). Rolling runs save no annotated video and no raw person crops unless you ask for them (`--save-video`, `--save-crops`).
+`--roll-seconds 60` closes a segment every minute, and `--max-segments 1440` keeps the last 24 hours on disk. Without `-o`, each start writes a fresh `runs/run-N` folder, so a restarted process never collides with the previous run (an `-o` folder must be empty). `--camera-id door` names the camera, so the runs from each restart can be told apart from other cameras' runs. Rolling runs save no annotated video and no raw person crops unless you ask for them (`--save-video`, `--save-crops`).
+
+While it runs, the folder's `status.json` is rewritten about once a second. It holds whether the camera is online, how many people are in view, and the line totals since the run started, and it keeps updating while the camera sends nothing. `manifest.json` and `status.json` also record `closed_through_utc`: every row and event before that time is in a closed segment and won't change.
 
 ## 2. Connect your agent
 
