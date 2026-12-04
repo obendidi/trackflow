@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +13,7 @@ import numpy as np
 import pytest
 
 from trackflow import CountingLine, Detection, TrackflowPipeline
-from trackflow.streaming import RollingObservationWriter
+from trackflow.streaming import RollingObservationWriter, _utc_iso
 
 
 def _frame(i: int) -> np.ndarray:
@@ -220,3 +221,125 @@ def test_failed_run_ends_with_error(tmp_path: Path) -> None:
         )
     status = _read_json(run / "status.json")
     assert status["state"] == "ended" and status["end_reason"] == "error"
+
+
+def _write_status(run: Path, camera_id: str, start: str, **fields: Any) -> None:
+    run.mkdir(parents=True)
+    status = {
+        "schema": "trackflow.status.v1",
+        "camera_id": camera_id,
+        "start_wall_time_utc": start,
+        "state": "running",
+        "end_reason": None,
+        "online": True,
+        "in_view": {"person": 2},
+        "line_totals": {"door": {"in": 3, "out": 1}},
+        "closed_through_utc": None,
+        "updated_utc": _utc_iso(),
+        **fields,
+    }
+    (run / "status.json").write_text(json.dumps(status), encoding="utf-8")
+
+
+def test_live_status_reports_each_camera(tmp_path: Path) -> None:
+    pytest.importorskip("duckdb")
+    from trackflow.mcp_server import TrackflowQueryService
+
+    stale = _utc_iso(datetime.now(timezone.utc) - timedelta(seconds=30))
+    _write_status(
+        tmp_path / "door-1",
+        "door",
+        "2026-12-04T10:00:00Z",
+        state="ended",
+        end_reason="source_ended",
+        online=False,
+        line_totals={"door": {"in": 40, "out": 38}},
+    )
+    _write_status(tmp_path / "door-2", "door", "2026-12-04T11:00:00Z")
+    _write_status(tmp_path / "lobby-1", "lobby", "2026-12-04T11:00:00Z", online=False)
+    _write_status(tmp_path / "hall-1", "hall", "2026-12-04T11:00:00Z", updated_utc=stale)
+    _write_status(tmp_path / "gate-1", "gate", "2026-12-04T11:00:00Z")
+    _write_status(tmp_path / "gate-2", "gate", "2026-12-04T11:05:00Z")
+    service = TrackflowQueryService(tmp_path)
+
+    cams = {c["camera_id"]: c for c in service.live_status()}
+    door = cams["door"]
+    assert (door["state"], door["run_id"], door["in_view"]) == ("online", "door-2", {"person": 2})
+    assert door["previous_run"] == {
+        "run_id": "door-1",
+        "state": "ended",
+        "end_reason": "source_ended",
+        "last_frame_utc": None,
+        "line_totals": {"door": {"in": 40, "out": 38}},
+    }
+    assert (cams["lobby"]["state"], cams["lobby"]["in_view"]) == ("offline", None)
+    assert cams["hall"]["state"] == "unknown"  # no update for 30 s: crashed or hung
+    assert cams["gate"]["conflicting_run_ids"] == ["gate-1", "gate-2"]
+    assert "conflicting_run_ids" not in door
+    assert [c["camera_id"] for c in service.live_status("lobby")] == ["lobby"]
+    with pytest.raises(FileNotFoundError, match="nope"):
+        service.live_status("nope")
+
+
+def test_line_counts_by_clock_time_window(tmp_path: Path) -> None:
+    pytest.importorskip("duckdb")
+    from trackflow.mcp_server import TrackflowQueryService
+
+    run = tmp_path / "door-1"
+    TrackflowPipeline(
+        detector=_Walker(), lines=[CountingLine("door", (0.0, 50.0), (100.0, 50.0))]
+    ).run(
+        "replay.mp4",
+        output_dir=run,
+        save_video=False,
+        roll_seconds=0.05,
+        reconnect=False,
+        camera_id="door",
+        capture_factory=_Capture(300, delay_s=0.003),
+    )
+    manifest = _read_json(run / "manifest.json")
+    crossings = [
+        e for e in _events(run, manifest["segments"]["events"]) if e["type"] == "line_crossed"
+    ]
+    start, end = manifest["start_wall_time_utc"], manifest["closed_through_utc"]
+    middle = crossings[len(crossings) // 2]["wall_time_utc"]
+    service = TrackflowQueryService(tmp_path)
+
+    def window(lo: str, hi: str) -> int:
+        res = service.query_line_counts("door-1", min_wall_time_utc=lo, max_wall_time_utc=hi)
+        assert res["closed_through_utc"] == end
+        return sum(r["count_in"] + r["count_out"] for r in res["crossings"])
+
+    assert window(start, end) == len([e for e in crossings if e["wall_time_utc"] < end])
+    # Half-open windows tile: the crossing at `middle` is counted once.
+    assert window(start, middle) + window(middle, end) == window(start, end)
+    assert window(start, middle) == len([e for e in crossings if e["wall_time_utc"] < middle])
+    assert service.list_runs()[0]["camera_id"] == "door"
+
+
+def test_clock_time_window_needs_wall_times(tmp_path: Path) -> None:
+    pytest.importorskip("duckdb")
+    from trackflow.mcp_server import TrackflowQueryService
+
+    run = tmp_path / "old"
+    run.mkdir()
+    (run / "summary.json").write_text("{}", encoding="utf-8")
+    (run / "events.json").write_text(
+        json.dumps(
+            [
+                {
+                    "frame_idx": 3,
+                    "timestamp_s": 0.1,
+                    "type": "line_crossed",
+                    "line": "door",
+                    "direction": "in",
+                    "track_id": 1,
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    service = TrackflowQueryService(tmp_path)
+    assert service.query_line_counts("old")["crossings"][0]["count_in"] == 1
+    with pytest.raises(ValueError, match="no wall_time_utc"):
+        service.query_line_counts("old", min_wall_time_utc="2026-12-04T10:00:00Z")

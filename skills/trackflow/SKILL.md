@@ -132,11 +132,12 @@ Prefer querying finished or rolling runs over reading video frames yourself: the
 claude mcp add trackflow -- uvx --from "trackflow-python[mcp]" trackflow mcp /path/to/runs
 
 # Record a camera all day so the server can read it while it runs (one closed segment per minute)
-trackflow run "$CAMERA_URL" --line "door=640,300,640,720" --roll-seconds 60 --max-segments 1440  # new runs/run-N per start
+trackflow run "$CAMERA_URL" --line "door=640,300,640,720" --roll-seconds 30 --max-segments 2880 --camera-id door  # new runs/run-N per start
 ```
 
-- Tools: `list_runs`, `query_line_counts`, `query_dwell` (zones need `--homography`), `query_sql` (read-only DuckDB over `tracks`, `events`, `track_cards`; 200 rows by default), `search_tracks` (needs `--query` or `--vlm` at record time), `export_clip` (blurred MP4 by default).
-- Rolling runs are visible up to the last closed segment, so answers trail the camera by up to `--roll-seconds`. A restarted camera writes a new run folder; call `list_runs` first.
+- Tools: `list_runs`, `live_status`, `query_line_counts`, `query_dwell` (zones need `--homography`), `query_sql` (read-only DuckDB over `tracks`, `events`, `track_cards`; 200 rows by default), `search_tracks` (needs `--query` or `--vlm` at record time), `export_clip` (blurred MP4 by default).
+- Live cameras: poll `live_status` for online/offline/unknown, people in view and line totals; subtract two readings with the same `run_id` to get new crossings. For exact windows, call `query_line_counts` with `min_wall_time_utc`/`max_wall_time_utc` and keep the end at or before `closed_through_utc` (data before it is final).
+- Closed segments trail the camera by up to `--roll-seconds`. A restarted camera writes a new run folder with the same `--camera-id`.
 - The server must run on the machine that holds the runs; for a remote box use `ssh host "uvx --from 'trackflow-python[mcp]' trackflow mcp /srv/runs"` as the command.
 
 ## Boundaries

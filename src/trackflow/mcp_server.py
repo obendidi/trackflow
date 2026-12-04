@@ -11,7 +11,8 @@ import contextlib
 import json
 import re
 import threading
-from datetime import datetime
+from collections import defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,14 @@ _READONLY_SQL_START_RE = re.compile(
     r"^\s*(?:SELECT|WITH|EXPLAIN|DESCRIBE|SHOW|SUMMARIZE)\b", re.IGNORECASE
 )
 _MAX_SQL_LIMIT = 2000
+# A running status.json not rewritten for this long means its process died or hung.
+_STALE_STATUS_S = 5.0
+
+
+def _parse_utc(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
 
 
 def _anonymize_satisfies(existing: str, requested: str) -> bool:
@@ -185,6 +194,7 @@ class TrackflowQueryService:
             runs.append(
                 {
                     "run_id": rel,
+                    "camera_id": (manifest or {}).get("camera_id"),
                     "mode": mode,
                     "live": live,
                     "anonymize_mode": anon,
@@ -327,6 +337,7 @@ class TrackflowQueryService:
                 {
                     "frame_idx": int(e.get("frame_idx", e.get("tick_idx", 0))),
                     "timestamp_s": float(e.get("timestamp_s", 0.0)),
+                    "wall_time_utc": _parse_utc(e.get("wall_time_utc")),
                     "type": str(e.get("type", "event")),
                     "line": e.get("line"),
                     "direction": e.get("direction"),
@@ -420,6 +431,66 @@ class TrackflowQueryService:
                 raise
             finally:
                 con.close()
+
+    def live_status(self, camera_id: str | None = None) -> list[dict[str, Any]]:
+        """State of each camera from the ``status.json`` its runs keep current."""
+        now = datetime.now(timezone.utc)
+        runs_by_camera: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for path in sorted(self.runs_dir.rglob("status.json")):
+            run_dir = path.parent.resolve()
+            if not run_dir.is_relative_to(self.runs_dir) or run_dir.is_relative_to(self.export_dir):
+                continue
+            try:
+                status = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue  # removed between listing and reading
+            updated = _parse_utc(status.get("updated_utc"))
+            if status.get("state") == "ended":
+                state = "ended"
+            elif updated is None or (now - updated).total_seconds() > _STALE_STATUS_S:
+                state = "unknown"
+            else:
+                state = "online" if status.get("online") else "offline"
+            rel = "." if run_dir == self.runs_dir else run_dir.relative_to(self.runs_dir).as_posix()
+            runs_by_camera[str(status.get("camera_id") or rel)].append(
+                {**status, "run_id": rel, "state": state}
+            )
+        if camera_id is not None and camera_id not in runs_by_camera:
+            raise FileNotFoundError(f"No run with a status.json for camera {camera_id!r}.")
+
+        cameras: list[dict[str, Any]] = []
+        for cid in sorted(runs_by_camera):
+            if camera_id is not None and cid != camera_id:
+                continue
+            runs = sorted(runs_by_camera[cid], key=lambda r: str(r.get("start_wall_time_utc")))
+            current, previous = runs[-1], (runs[-2] if len(runs) > 1 else None)
+            camera = {
+                "camera_id": cid,
+                "state": current["state"],
+                "run_id": current["run_id"],
+                "start_wall_time_utc": current.get("start_wall_time_utc"),
+                "end_reason": current.get("end_reason"),
+                "last_frame_utc": current.get("last_frame_utc"),
+                "fps": current.get("fps"),
+                "in_view": current.get("in_view") if current["state"] == "online" else None,
+                "line_totals": current.get("line_totals") or {},
+                "closed_through_utc": current.get("closed_through_utc"),
+                "updated_utc": current.get("updated_utc"),
+                "previous_run": None
+                if previous is None
+                else {
+                    "run_id": previous["run_id"],
+                    "state": previous["state"],
+                    "end_reason": previous.get("end_reason"),
+                    "last_frame_utc": previous.get("last_frame_utc"),
+                    "line_totals": previous.get("line_totals") or {},
+                },
+            }
+            running = [r["run_id"] for r in runs if r["state"] in ("online", "offline")]
+            if len(running) > 1:
+                camera["conflicting_run_ids"] = running
+            cameras.append(camera)
+        return cameras
 
     def query_sql(
         self,
@@ -602,8 +673,14 @@ class TrackflowQueryService:
         *,
         line_name: str | None = None,
         bucket_seconds: float | None = None,
+        min_wall_time_utc: str | None = None,
+        max_wall_time_utc: str | None = None,
     ) -> dict[str, Any]:
-        """Return directional line-crossing totals and optional time-bucketed counts."""
+        """Return directional line-crossing totals and optional time-bucketed counts.
+
+        ``min_wall_time_utc`` (inclusive) and ``max_wall_time_utc`` (exclusive) limit
+        ``crossings`` to a clock-time window, so consecutive windows never count a crossing twice.
+        """
         run_dir = self._resolve_run_dir(run_id)
         summary, manifest = self._read_run_meta(run_dir)
         totals = (
@@ -623,6 +700,22 @@ class TrackflowQueryService:
             if line_name is not None:
                 clauses.append("line = ?")
                 params.append(line_name)
+            if min_wall_time_utc is not None or max_wall_time_utc is not None:
+                untimed = con.execute(
+                    "SELECT count(*) FROM events WHERE type = 'line_crossed' "
+                    "AND wall_time_utc IS NULL"
+                ).fetchone()[0]
+                if untimed:
+                    raise ValueError(
+                        f"Run {run_id!r} records no wall_time_utc on line crossings (a recorded "
+                        "file or an older version), so it can't be filtered by clock time."
+                    )
+            if min_wall_time_utc is not None:
+                clauses.append("wall_time_utc >= CAST(? AS TIMESTAMPTZ)")
+                params.append(min_wall_time_utc)
+            if max_wall_time_utc is not None:
+                clauses.append("wall_time_utc < CAST(? AS TIMESTAMPTZ)")
+                params.append(max_wall_time_utc)
             where_sql = " AND ".join(clauses)
             if bucket_seconds is not None and bucket_seconds > 0:
                 sql = f"""
@@ -659,6 +752,7 @@ class TrackflowQueryService:
             "run_id": run_id,
             "totals": totals,
             "crossings": buckets,
+            "closed_through_utc": (manifest or {}).get("closed_through_utc"),
         }
 
     def search_tracks(
@@ -926,14 +1020,34 @@ def create_mcp_server(
         )
 
     @mcp.tool()
+    def live_status(camera_id: str | None = None) -> list[dict[str, Any]]:
+        """Current state of each camera: online, offline, unknown (no update for 5 s: crashed
+        or hung), or ended; people in view; line totals since its run started; and
+        closed_through_utc, before which data is final. To count new crossings, subtract two
+        readings that have the same run_id (totals restart with each run; previous_run holds the
+        last run's final totals)."""
+        return service.live_status(camera_id)
+
+    @mcp.tool()
     def query_line_counts(
         run_id: str,
         line_name: str | None = None,
         bucket_seconds: float | None = None,
+        min_wall_time_utc: str | None = None,
+        max_wall_time_utc: str | None = None,
     ) -> dict[str, Any]:
-        """Query directional line-crossing counts (in/out) with optional time bucketing."""
+        """Query directional line-crossing counts (in/out) with optional time bucketing.
+
+        totals cover the whole run so far. crossings can be limited to a UTC window
+        [min_wall_time_utc, max_wall_time_utc), e.g. "2026-12-04T14:00:00Z". On a live run,
+        only data before closed_through_utc is final: keep max_wall_time_utc at or below it and
+        the same window always returns the same counts."""
         return service.query_line_counts(
-            run_id, line_name=line_name, bucket_seconds=bucket_seconds
+            run_id,
+            line_name=line_name,
+            bucket_seconds=bucket_seconds,
+            min_wall_time_utc=min_wall_time_utc,
+            max_wall_time_utc=max_wall_time_utc,
         )
 
     @mcp.tool()

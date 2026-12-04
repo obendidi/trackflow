@@ -62,8 +62,9 @@ Keep the inner quotes: shells such as zsh otherwise read `[mcp]` as a file patte
 
 | Tool | Answers |
 | :--- | :--- |
-| `list_runs` | Which runs exist, whether each is live or finished, its privacy mode, and headline counts |
-| `query_line_counts` | In and out crossings per counting line, optionally per time bucket |
+| `list_runs` | Which runs exist, whether each is live or finished, its camera, its privacy mode, and headline counts |
+| `live_status` | Each camera right now: online, offline, unknown (no update for 5 s, so crashed or hung) or ended; people in view; line totals since its run started; and how its previous run ended |
+| `query_line_counts` | In and out crossings per counting line, optionally per time bucket or within a UTC window such as 14:00 to 14:10 |
 | `query_dwell` | Time spent and unique visitors per zone, for runs with floorplan zones (`--homography` or `trackflow multi`) |
 | `query_sql` | Read-only DuckDB SQL over the run's `tracks`, `events` and `track_cards` views (plus `world_tracks` and `camera_tracks` for multi-camera runs). 200 rows by default, 2,000 at most, 5 s timeout |
 | `search_tracks` | Natural-language search over the run's tracks, such as "person in a red jacket". Needs a run recorded with `--query` or `--vlm` |
@@ -71,13 +72,19 @@ Keep the inner quotes: shells such as zsh otherwise read `[mcp]` as a file patte
 
 Questions that work well:
 
+- "Is the door camera up, and how many people are in view?"
 - "How many people crossed the door line in each 15-minute window today?"
 - "Which tracks stayed in view longer than five minutes?"
 - "Find the person in a red jacket and export a clip of them."
 
 ## How fresh the answers are
 
-Finished runs are complete. For a rolling run, the server re-reads the run on every call and sees each segment once it closes, so answers trail the camera by up to `--roll-seconds`. A restarted camera writes a new run folder, so ask `list_runs` for the latest one.
+Finished runs are complete. A running camera answers in two ways:
+
+- **Now:** `live_status` reads the run's `status.json`, which is about one second old. To count new crossings, read it twice and subtract the totals. Totals restart with each run, so only subtract readings with the same `run_id`; `previous_run` holds the last run's final totals.
+- **Exact windows:** `query_line_counts` and the other tools read closed segments, so they trail the camera by up to `--roll-seconds`. Everything before `closed_through_utc` is final, so a window that ends at or before it returns the same counts every time. For agent setups, `--roll-seconds 30` keeps that lag short.
+
+A restarted camera writes a new run folder with the same `--camera-id`; `live_status` shows the newest one.
 
 ## Privacy
 
