@@ -512,6 +512,8 @@ def test_pipeline_postprocess_e2e_exports_privacy_events_and_progressive_overlay
 
     pq_tbl = pq.read_table(out_dir / "tracks.parquet")
     assert pq_tbl.num_rows == 30 and set(pq_tbl["track_id"].to_pylist()) == {1}
+    # Exactly the 3 filled-in rows are marked as not observed.
+    assert pq_tbl["observed"].to_pylist().count(False) == 3
     assert len(list(csv.reader((out_dir / "tracks.txt").read_text().splitlines()))) == 30
 
     events = json.loads((out_dir / "events.json").read_text(encoding="utf-8"))

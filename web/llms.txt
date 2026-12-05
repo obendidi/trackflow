@@ -83,7 +83,7 @@ Trackflow code is **Apache-2.0**. Check weight licenses before commercial use:
 
 ## Parquet / JSONL Schema (`tracks.parquet`, `tracks.jsonl`, `tracks.csv`)
 
-Columns: `frame_idx` (int64), `timestamp_s` (float64), `track_id` (int64), `class_id` (int64), `class_name` (string), `confidence` (float64, 0–1), `x1`, `y1`, `x2`, `y2`, `width`, `height` (float64 pixels), `age` (int64), `hits` (int64), `recovered` (bool), `query_score` (float64), `query_match` (bool), `world_x`, `world_y` (float64), `zone` (string).
+Columns: `frame_idx` (int64), `timestamp_s` (float64), `track_id` (int64), `class_id` (int64), `class_name` (string), `confidence` (float64, 0–1), `x1`, `y1`, `x2`, `y2`, `width`, `height` (float64 pixels), `age` (int64), `hits` (int64), `recovered` (bool), `query_score` (float64), `query_match` (bool), `world_x`, `world_y` (float64), `zone` (string), `wall_time_utc` (UTC timestamp, null for recorded files), `generation` (int64), `observed` (bool, false on rows post-processing filled in between detections).
 
 ## Docs & Migration Guides
 

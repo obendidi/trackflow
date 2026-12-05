@@ -116,7 +116,7 @@ Each `trackflow run` creates a clean folder (`runs/run-1`, `runs/run-2`, …):
 | :--- | :--- | :--- |
 | `tracks.parquet` | `parquet` in `--export` | Snappy-compressed Arrow Parquet observations (DuckDB-ready) |
 | `tracks.jsonl` | `jsonl` in `--export` | One JSON object per tracked observation |
-| `tracks.csv` | `csv` in `--export` | CSV with the same 20 columns as Parquet |
+| `tracks.csv` | `csv` in `--export` | CSV with the same 23 columns as Parquet |
 | `tracks.txt` | `mot` in `--export` | 1-indexed MOTChallenge format (`frame,id,x,y,w,h,conf,-1,-1,-1`) for TrackEval |
 | `report.html` | `html` in `--export` | Self-contained HTML summary report |
 | `annotated.mp4` | `--save-video` (default) | Annotated video with boxes, track IDs, trails, lines, and optional anonymization |
@@ -143,3 +143,6 @@ Each `trackflow run` creates a clean folder (`runs/run-1`, `runs/run-2`, …):
 | `query_match` | `bool` | Whether `query_score` exceeded `--query-threshold` |
 | `world_x`, `world_y` | `float64` | Floorplan coordinates in meters (populated when `--homography` is set) |
 | `zone` | `string` | Active dwell zone name on the floorplan (empty when outside zones or uncalibrated) |
+| `wall_time_utc` | `timestamp[us, UTC]` | When the frame was read, on RTSP/HTTP and `--roll-seconds` runs; `null` for video files, image folders, and camera indexes without `--roll-seconds` |
+| `generation` | `int64` | Stream connection the frame came from: `1` for the first, `+1` after each reconnect or frame-size change; `0` when there is no stream connection |
+| `observed` | `bool` | `true` when the box comes from a detection in this frame; `false` when post-processing filled it in between detections |

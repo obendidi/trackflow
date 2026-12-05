@@ -8,7 +8,7 @@ import os
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,13 +22,8 @@ import pyarrow.parquet as pq
 
 from trackflow.sinks import PARQUET_SCHEMA
 
-STREAM_PARQUET_SCHEMA = pa.schema(
-    [
-        *list(PARQUET_SCHEMA),
-        ("wall_time_utc", pa.timestamp("us", tz="UTC")),
-        ("generation", pa.int64()),
-    ]
-)
+# Rolling segments and ``tracks.parquet`` share one schema; this name is kept for imports.
+STREAM_PARQUET_SCHEMA = PARQUET_SCHEMA
 
 MANIFEST_SCHEMA = "trackflow.manifest.v1"
 STATUS_SCHEMA = "trackflow.status.v1"
@@ -41,6 +36,18 @@ def _utc_now() -> datetime:
 def _utc_iso(dt: datetime | None = None) -> str:
     val = _utc_now() if dt is None else dt
     return val.isoformat().replace("+00:00", "Z")
+
+
+def _wall_range(values: Iterable[datetime | str | None]) -> list[str] | None:
+    """Earliest and latest of ``values`` (datetimes or ISO strings) as ISO strings, or ``None``."""
+    times = [
+        v if isinstance(v, datetime) else datetime.fromisoformat(v.replace("Z", "+00:00"))
+        for v in values
+        if v is not None
+    ]
+    if not times:
+        return None
+    return [_utc_iso(min(times)), _utc_iso(max(times))]
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -764,6 +771,9 @@ class RollingObservationWriter:
         self._closed_events: deque[str] = deque()
         self._closed_aliases: deque[str] = deque()
         self._closed_cards: deque[str] = deque()
+        # Earliest and latest ``wall_time_utc`` in each retained segment file, so readers of a
+        # time window can skip the others.
+        self._segment_times: dict[str, list[str]] = {}
         self.total_rows_written = 0
         self.segments_rotated = 0
         self._closed = False
@@ -880,8 +890,16 @@ class RollingObservationWriter:
             return []
         evicted: list[Path] = []
         while len(ring) > self.max_segments:
-            evicted.append(self.out_dir / ring.popleft())
+            rel = ring.popleft()
+            self._segment_times.pop(rel, None)
+            evicted.append(self.out_dir / rel)
         return evicted
+
+    def _close_segment_file(self, ring: deque[str], rel: str, rows: list[dict[str, Any]]) -> None:
+        ring.append(rel)
+        span = _wall_range(r.get("wall_time_utc") for r in rows)
+        if span is not None:
+            self._segment_times[rel] = span
 
     def _flush_segment(
         self,
@@ -904,7 +922,7 @@ class RollingObservationWriter:
             with pq.ParquetWriter(tmp_pq, self.schema, compression="snappy") as writer:
                 writer.write_table(table)
             tmp_pq.replace(final_pq)
-            self._closed_tracks.append(f"segments/{final_pq.name}")
+            self._close_segment_file(self._closed_tracks, f"segments/{final_pq.name}", rows)
             to_unlink.extend(self._collect_evictions(self._closed_tracks))
             self.total_rows_written += len(rows)
 
@@ -912,14 +930,14 @@ class RollingObservationWriter:
             evs, self._events_buf = self._events_buf, []
             final_ev = self.segments_dir / f"events_{seq:06d}.jsonl"
             _atomic_write_text(final_ev, "".join(json.dumps(e) + "\n" for e in evs))
-            self._closed_events.append(f"segments/{final_ev.name}")
+            self._close_segment_file(self._closed_events, f"segments/{final_ev.name}", evs)
             to_unlink.extend(self._collect_evictions(self._closed_events))
 
         if self._aliases_buf:
             aliases, self._aliases_buf = self._aliases_buf, []
             final_al = self.segments_dir / f"id_aliases_{seq:06d}.jsonl"
             _atomic_write_text(final_al, "".join(json.dumps(a) + "\n" for a in aliases))
-            self._closed_aliases.append(f"segments/{final_al.name}")
+            self._close_segment_file(self._closed_aliases, f"segments/{final_al.name}", aliases)
             to_unlink.extend(self._collect_evictions(self._closed_aliases))
 
         if self._cards_buf:
@@ -968,6 +986,7 @@ class RollingObservationWriter:
                 "id_aliases": list(self._closed_aliases),
                 "cards": list(self._closed_cards),
             },
+            "segment_times": dict(self._segment_times),
             **self._extra_manifest,
         }
         if health is not None:

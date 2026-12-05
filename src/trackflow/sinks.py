@@ -7,6 +7,7 @@ import html
 import json
 from collections.abc import Iterable, Sequence
 from contextlib import ExitStack
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -41,8 +42,22 @@ PARQUET_SCHEMA = pa.schema(
         ("world_x", pa.float64()),
         ("world_y", pa.float64()),
         ("zone", pa.string()),
+        # When the frame was read, on RTSP/HTTP and --roll-seconds runs; null otherwise.
+        ("wall_time_utc", pa.timestamp("us", tz="UTC")),
+        # Stream connection: 1 on the first, +1 after each reconnect or frame-size change; 0 for files.
+        ("generation", pa.int64()),
+        # False when post-processing filled the box in between detections.
+        ("observed", pa.bool_()),
     ]
 )
+
+
+def _text_row(record: dict[str, Any]) -> dict[str, Any]:
+    """The record with ``wall_time_utc`` as ISO 8601 text, for JSONL and CSV."""
+    wall = record.get("wall_time_utc")
+    if isinstance(wall, datetime):
+        return {**record, "wall_time_utc": wall.isoformat().replace("+00:00", "Z")}
+    return record
 
 
 class ObservationWriter:
@@ -78,10 +93,12 @@ class ObservationWriter:
         batch, self._batch = self._batch, []
         if self._parquet is not None:
             self._parquet.write_table(pa.Table.from_pylist(batch, schema=PARQUET_SCHEMA))
-        if self._csv is not None:
-            self._csv.writerows(batch)
-        if self._jsonl is not None:
-            self._jsonl.writelines(json.dumps(r) + "\n" for r in batch)
+        if self._csv is not None or self._jsonl is not None:
+            text_rows = [_text_row(r) for r in batch]
+            if self._csv is not None:
+                self._csv.writerows(text_rows)
+            if self._jsonl is not None:
+                self._jsonl.writelines(json.dumps(r) + "\n" for r in text_rows)
         if self._mot is not None:
             for r in batch:
                 self._mot.writerow(

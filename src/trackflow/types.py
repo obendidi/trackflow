@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 import numpy as np
@@ -71,7 +72,16 @@ class Track:
     def foot_point(self) -> tuple[float, float]:
         return ((self.bbox[0] + self.bbox[2]) * 0.5, self.bbox[3])
 
-    def to_record(self, frame_idx: int, timestamp_s: float) -> dict[str, Any]:
+    def to_record(
+        self,
+        frame_idx: int,
+        timestamp_s: float,
+        *,
+        wall_time_utc: datetime | None = None,
+        generation: int = 0,
+    ) -> dict[str, Any]:
+        """One ``PARQUET_SCHEMA`` row. Tracker output is always ``observed``: trackers emit only
+        tracks matched to a detection in this frame."""
         x1, y1, x2, y2 = self.bbox
         return {
             "frame_idx": int(frame_idx),
@@ -94,6 +104,9 @@ class Track:
             "world_x": None if self.world_xy is None else round(float(self.world_xy[0]), 3),
             "world_y": None if self.world_xy is None else round(float(self.world_xy[1]), 3),
             "zone": self.zone,
+            "wall_time_utc": wall_time_utc,
+            "generation": int(generation),
+            "observed": True,
         }
 
 
