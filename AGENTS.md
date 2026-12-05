@@ -4,11 +4,16 @@ Real-time people & object tracking toolkit (Python package `trackflow-python` + 
 
 ## Layout
 
-- `src/trackflow/`: Python library and Typer CLI (`detector.py`, `models.py`, `tracker.py`, `ocsort.py`, `boosttrack.py`, `reid.py`, `pipeline.py`, `privacy.py`, `homography.py`, `lines.py`, `inspector.py`, `inspector_ui.html`, `sinks.py`, `benchmark.py`, `cli.py`).
+- `src/trackflow/`: Python library and Typer CLI (`cli.py`):
+  - Detection and tracking: `detector.py`, `models.py`, `tracker.py`, `ocsort.py`, `boosttrack.py`, `nltrack.py`, `reid.py`, `types.py`, `_accel.py` (loads the Rust core).
+  - Running: `pipeline.py` (`trackflow run`), `streaming.py` (stream reconnects, rolling segments, `manifest.json`, `status.json`), `postprocess.py` (offline and stream post-processing), `multicam.py` (`trackflow multi`), `mask_fallback.py` and `sam2_adapter.py` (`--mask-fallback`).
+  - Outputs and analysis: `sinks.py`, `lines.py`, `homography.py`, `privacy.py`, `inspector.py`, `inspector_ui.html`, `mcp_server.py` (`trackflow mcp`), `benchmark.py`.
 - `web/`: Static WebGPU playground (plain HTML/JS, zero build step), deployed to GitHub Pages on pushes to `main` via `.github/workflows/pages.yml`.
 - `tests/`: Pytest suite including Node-backed JS parity tests (`tests/test_web_parity.py`) and release checks (`tests/test_release.py`).
 - `scripts/release_notes.py`: Validates version/tag/changelog consistency during releases.
 - `scripts/eval_mot17.py`: Scores presets and trackers on MOT17 (the README's accuracy tables).
+- `scripts/eval_agent.py`: Agent benchmark; checks whether an agent answers questions about video correctly through the CLI or the MCP tools.
+- `docs/`: MkDocs site. `docs/reference/cli.md` lists every `trackflow` command and flag; update it when you add or change one.
 
 ## Commands
 
@@ -17,6 +22,8 @@ Real-time people & object tracking toolkit (Python package `trackflow-python` + 
 - **Test**: `uv run pytest` (requires Node.js on `PATH` for `tests/test_web_parity.py`)
 - **Weight smoke tests** (downloads HF weights): `TRACKFLOW_TEST_WEIGHTS=1 uv run pytest tests/test_model_weights.py`
 - **MOT17 accuracy** (downloads about 425 MB once; needs `uvx`): `uv run python scripts/eval_mot17.py --models rtdetr-v2-r18 --trackers bytetrack,botsort+osnet`; on Apple Silicon add `--device coreml` to run on the GPU, which gives the same scores. Rerun it after changing a tracker, a detector or preprocessing, and update the README tables.
+- **Agent benchmark**: `uv run python scripts/eval_agent.py prepare --device coreml`, then `ask --arm cli|mcp|vlm` and `score`. `ask` calls a paid model; `--dry-run` prints one command and prompt without calling anything.
+- **Docs**: `uv sync --extra docs && uv run mkdocs build --strict`
 - **Build**: `uv build`
 - **Web playground preview**: `python3 -m http.server 4173 --bind 127.0.0.1 --directory web`
 
