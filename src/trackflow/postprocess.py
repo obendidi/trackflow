@@ -2417,6 +2417,9 @@ def postprocess_records(
                 "world_x": None,
                 "world_y": None,
                 "zone": None,
+                "wall_time_utc": records[si].get("wall_time_utc") if si >= 0 else None,
+                "generation": int(records[si].get("generation", 0)) if si >= 0 else 0,
+                "observed": si >= 0,
             }
         )
 
@@ -2850,6 +2853,7 @@ class StreamingPostprocessor:
                 "zone": None,
                 "wall_time_utc": wt,
                 "generation": gen,
+                "observed": si >= 0,
             }
             emitted.append(rec_out)
 

@@ -105,7 +105,9 @@ def test_streaming_postprocess_interpolates_real_timestamps_and_handles_huge_fra
         r = frames_out[base_frame + k]
         assert abs(r["timestamp_s"] - (1000.0 + k * 0.055)) < 0.01
         assert r["wall_time_utc"] is not None
+        assert r["observed"] is False
     assert sp.total_interpolated_rows == 3
+    assert [r["observed"] for r in out].count(False) == 3
     assert len({r["track_id"] for r in out}) == 1
 
 

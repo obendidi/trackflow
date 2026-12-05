@@ -21,7 +21,7 @@ import pyarrow.parquet as pq
 
 from trackflow.homography import DwellZone, FloorplanHomography
 from trackflow.reid import search_track_cards
-from trackflow.sinks import PARQUET_SCHEMA
+from trackflow.sinks import PARQUET_SCHEMA, _text_row
 
 UI_HTML_PATH = Path(__file__).with_name("inspector_ui.html")
 _IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
@@ -193,10 +193,10 @@ def load_run_payload(run_dir: Path) -> dict[str, Any]:
         with jsonl_path.open(encoding="utf-8") as rows:
             records = [json.loads(line) for line in rows if line.strip()]
     elif present("parquet", parquet_path):
-        records = pq.read_table(str(parquet_path)).to_pylist()
+        records = [_text_row(r) for r in pq.read_table(str(parquet_path)).to_pylist()]
     elif present("csv", csv_path):
         opts = pcsv.ConvertOptions(column_types=PARQUET_SCHEMA, strings_can_be_null=True)
-        records = pcsv.read_csv(csv_path, convert_options=opts).to_pylist()
+        records = [_text_row(r) for r in pcsv.read_csv(csv_path, convert_options=opts).to_pylist()]
 
     frames_map: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for rec in records:
