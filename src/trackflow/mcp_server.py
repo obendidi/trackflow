@@ -12,6 +12,7 @@ import json
 import re
 import threading
 from collections import defaultdict
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,7 @@ import pyarrow.parquet as pq
 from trackflow.inspector import _resolve_frame_source
 from trackflow.privacy import AnonymizeMode, PrivacyAnonymizer
 from trackflow.reid import VlmEmbedder, search_track_cards
+from trackflow.sinks import PARQUET_SCHEMA, TRACK_COLUMN_DOCS
 from trackflow.tracker import create_tracker
 from trackflow.types import Detection, Track
 
@@ -34,12 +36,161 @@ _READONLY_SQL_START_RE = re.compile(
 _MAX_SQL_LIMIT = 2000
 # A running status.json not rewritten for this long means its process died or hung.
 _STALE_STATUS_S = 5.0
+# One line per column of the MCP views; tracks columns come from TRACK_COLUMN_DOCS.
+_VIEW_COLUMN_DOCS: dict[str, dict[str, str]] = {
+    "*": {
+        "run_id": "Run folder the row comes from",
+        "camera_id": "Camera the run recorded (--camera-id); null for runs without one",
+    },
+    "events": {
+        "type": "Event type, such as line_crossed, track_started or stream_disconnected",
+        "line": "Counting line name, for line_crossed",
+        "direction": "in or out, for line_crossed",
+        "track_id": "Track the event is about, if any",
+        "wall_time_utc": "When the frame that produced the event was read (UTC); null for "
+        "recorded files",
+        "payload_json": "The full event as JSON",
+    },
+    "track_cards": {
+        "first_frame": "First frame of the track",
+        "last_frame": "Last frame of the track",
+        "first_timestamp_s": "First appearance, seconds from the start of the run",
+        "last_timestamp_s": "Last appearance, seconds from the start of the run",
+        "duration_s": "Seconds between first and last appearance",
+        "frame_count": "Frames the track appears in",
+        "best_confidence": "Highest detection score of the track",
+        "thumbnail": "Path of the track's crop thumbnail; null on anonymized runs",
+        "zones_visited": "Floorplan zones the track entered, as a JSON list",
+        "dwell_seconds_json": "Seconds spent in each zone, as a JSON object",
+    },
+    "id_aliases": {
+        "raw_track_id": "Track ID as first assigned",
+        "canonical_track_id": "Earlier track ID it was merged into by Re-ID",
+        "valid_from_frame": "First frame the merge applies to",
+        "similarity": "Re-ID similarity that justified the merge",
+    },
+    "tracks_canonical": {
+        "track_id": "Track ID after Re-ID merges (id_aliases)",
+        "raw_track_id": "Track ID as first assigned",
+    },
+    "world_tracks": {
+        "tick_idx": "Synchronized multi-camera step",
+        "global_track_id": "Track ID shared across cameras",
+        "world_vx": "Floorplan x velocity in m/s",
+        "world_vy": "Floorplan y velocity in m/s",
+        "num_cameras": "Cameras that saw the track at this step",
+        "camera_ids": "Those cameras, comma-separated",
+    },
+    "camera_tracks": {
+        "camera_id": "Camera of a multi-camera run",
+        "local_track_id": "Track ID within that camera",
+        "global_track_id": "Track ID shared across cameras",
+    },
+}
+_SCHEMA_NOTES = [
+    "A track is (run_id, track_id): track IDs restart in every run.",
+    "wall_time_utc is null for recorded files; use timestamp_s (seconds from the start of the run).",
+    "observed is false on rows post-processing filled in between detections. Count observed rows "
+    "for 'visible at that moment', all rows for 'present'.",
+    "On a live run, rows and events before closed_through_utc are final.",
+    "tracks_canonical applies Re-ID merges from id_aliases; tracks keeps the original IDs.",
+    "Camera queries (camera_id + a UTC window) read the camera's --roll-seconds runs, cut to the "
+    "window. coverage lists the parts of the window some run recorded; outside it, data is missing, "
+    "not zero.",
+]
 
 
 def _parse_utc(value: Any) -> datetime | None:
     if not isinstance(value, str) or not value:
         return None
     return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
+
+
+def _parse_window_utc(value: str, name: str) -> datetime:
+    """An ISO 8601 window bound; a time without an offset is read as UTC."""
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"{name} must be an ISO 8601 time such as 2026-12-05T08:00:00Z.") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _iso_z(value: datetime) -> str:
+    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _sql_str(value: str | None) -> str:
+    return "NULL" if value is None else "'" + value.replace("'", "''") + "'"
+
+
+def _sql_ts(value: datetime) -> str:
+    return f"TIMESTAMPTZ '{value.astimezone(timezone.utc).isoformat()}'"
+
+
+def _overlaps(span: list[str] | None, window: tuple[datetime, datetime] | None) -> bool:
+    """Whether a segment's ``[first, last]`` wall time can hold rows in ``[start, end)``."""
+    if window is None or not span:
+        return True
+    first, last = _parse_utc(span[0]), _parse_utc(span[1])
+    return first is None or last is None or (last >= window[0] and first < window[1])
+
+
+def _segment_paths(
+    run_dir: Path,
+    manifest: dict[str, Any] | None,
+    kind: str,
+    window: tuple[datetime, datetime] | None,
+) -> list[Path]:
+    """A run's ``kind`` segment files (``tracks`` or ``events``) that can hold rows in ``window``.
+
+    The manifest lists the closed segments; without one, every segment file on disk is read.
+    """
+    if manifest is not None and kind in manifest.get("segments", {}):
+        times = manifest.get("segment_times", {})
+        return [
+            run_dir / rel
+            for rel in manifest["segments"][kind]
+            if _overlaps(times.get(rel), window)
+        ]
+    suffix = "parquet" if kind == "tracks" else "jsonl"
+    return sorted((run_dir / "segments").glob(f"{kind}_*.{suffix}"))
+
+
+@dataclass(frozen=True)
+class _RunRef:
+    run_id: str
+    run_dir: Path
+    camera_id: str | None
+    # Camera queries read a run only up to its closed_through_utc: a closed segment can end
+    # with part of a later frame, whose other rows were never written.
+    until: datetime | None = None
+
+
+@dataclass(frozen=True)
+class _Scope:
+    """What a query reads: one run, or the runs of one camera within ``[start, end)``."""
+
+    runs: list[_RunRef]
+    camera_id: str | None = None
+    start: datetime | None = None
+    end: datetime | None = None
+    # Parts of the window that some run recorded, as [first, last] ISO pairs.
+    coverage: list[list[str]] = field(default_factory=list)
+    closed_through_utc: str | None = None
+
+    def describe(self) -> dict[str, Any]:
+        if self.camera_id is None:
+            return {"run_id": self.runs[0].run_id}
+        return {
+            "camera_id": self.camera_id,
+            "min_wall_time_utc": _iso_z(self.start) if self.start else None,
+            "max_wall_time_utc": _iso_z(self.end) if self.end else None,
+            "runs": [r.run_id for r in self.runs],
+            "coverage": self.coverage,
+            "closed_through_utc": self.closed_through_utc,
+        }
 
 
 def _anonymize_satisfies(existing: str, requested: str) -> bool:
@@ -165,6 +316,92 @@ class TrackflowQueryService:
         )
         return summary, manifest
 
+    def _rel(self, run_dir: Path) -> str:
+        return "." if run_dir == self.runs_dir else run_dir.relative_to(self.runs_dir).as_posix()
+
+    def _run_camera_id(self, run_dir: Path, manifest: dict[str, Any] | None) -> str | None:
+        """The run's camera: from ``manifest.json``, or ``status.json`` for runs without one."""
+        camera_id = (manifest or {}).get("camera_id")
+        if camera_id is None and (run_dir / "status.json").is_file():
+            with contextlib.suppress(OSError, json.JSONDecodeError):
+                camera_id = json.loads((run_dir / "status.json").read_text(encoding="utf-8")).get(
+                    "camera_id"
+                )
+        return camera_id
+
+    def _camera_runs(self, camera_id: str) -> list[tuple[Path, dict[str, Any]]]:
+        """``--roll-seconds`` runs recorded under ``camera_id``, with their manifests."""
+        runs: list[tuple[Path, dict[str, Any]]] = []
+        for manifest_path in sorted(self.runs_dir.rglob("manifest.json")):
+            run_dir = manifest_path.parent.resolve()
+            if (
+                not run_dir.is_relative_to(self.runs_dir)
+                or run_dir.is_relative_to(self.export_dir)
+                or run_dir.name == "camera_segments"
+            ):
+                continue
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue  # removed between listing and reading
+            if manifest.get("camera_id") == camera_id and manifest.get("mode", "single") == "single":
+                runs.append((run_dir, manifest))
+        if not runs:
+            raise FileNotFoundError(f"No --roll-seconds run has camera_id {camera_id!r}.")
+        return runs
+
+    def _scope(
+        self,
+        run_id: str | None,
+        camera_id: str | None,
+        min_wall_time_utc: str | None,
+        max_wall_time_utc: str | None,
+    ) -> _Scope:
+        """Resolve a query to one run, or to the ``--roll-seconds`` runs of a camera in a window."""
+        if (run_id is None) == (camera_id is None):
+            raise ValueError("Pass either run_id or camera_id.")
+        if run_id is not None:
+            run_dir = self._resolve_run_dir(run_id)
+            _, manifest = self._read_run_meta(run_dir)
+            return _Scope([_RunRef(run_id, run_dir, self._run_camera_id(run_dir, manifest))])
+        assert camera_id is not None
+        if min_wall_time_utc is None:
+            raise ValueError("A camera_id query needs min_wall_time_utc, the start of its UTC window.")
+        start = _parse_window_utc(min_wall_time_utc, "min_wall_time_utc")
+        end = (
+            datetime.now(timezone.utc)
+            if max_wall_time_utc is None
+            else _parse_window_utc(max_wall_time_utc, "max_wall_time_utc")
+        )
+        if end <= start:
+            raise ValueError("max_wall_time_utc must be after min_wall_time_utc.")
+
+        matched: list[tuple[datetime, datetime, _RunRef, str]] = []
+        for run_dir, manifest in self._camera_runs(camera_id):
+            # A run holds final data from its start up to its closed_through_utc watermark.
+            first = _parse_utc(manifest.get("start_wall_time_utc"))
+            last = _parse_utc(manifest.get("closed_through_utc"))
+            if first is None or last is None or last < start or first >= end:
+                continue
+            ref = _RunRef(self._rel(run_dir), run_dir, camera_id, until=last)
+            matched.append((first, last, ref, str(manifest["closed_through_utc"])))
+        matched.sort(key=lambda m: m[0])
+        coverage: list[list[datetime]] = []
+        for first, last, _, _ in matched:
+            lo, hi = max(first, start), min(last, end)
+            if coverage and lo <= coverage[-1][1]:
+                coverage[-1][1] = max(coverage[-1][1], hi)
+            else:
+                coverage.append([lo, hi])
+        return _Scope(
+            [m[2] for m in matched],
+            camera_id=camera_id,
+            start=start,
+            end=end,
+            coverage=[[_iso_z(lo), _iso_z(hi)] for lo, hi in coverage],
+            closed_through_utc=matched[-1][3] if matched else None,
+        )
+
     def list_runs(self) -> list[dict[str, Any]]:
         """List all completed and live rolling runs inside ``self.runs_dir``."""
         candidates: set[Path] = set()
@@ -194,7 +431,7 @@ class TrackflowQueryService:
             runs.append(
                 {
                     "run_id": rel,
-                    "camera_id": (manifest or {}).get("camera_id"),
+                    "camera_id": self._run_camera_id(rdir, manifest),
                     "mode": mode,
                     "live": live,
                     "anonymize_mode": anon,
@@ -221,148 +458,136 @@ class TrackflowQueryService:
             )
         return runs
 
-    def _open_sandboxed_connection(self, run_dir: Path) -> tuple[Any, list[str]]:
-        """Create a locked-down in-memory DuckDB connection over one run's whitelisted tables."""
+    def _open_sandboxed_connection(self, scope: _Scope) -> tuple[Any, list[str]]:
+        """Create a locked-down in-memory DuckDB connection over the scope's whitelisted tables.
+
+        ``tracks``, ``events``, ``track_cards``, ``id_aliases`` and ``tracks_canonical`` carry
+        ``run_id`` and ``camera_id`` columns. For a camera scope they hold every run of the
+        camera, cut to ``[scope.start, scope.end)`` on ``wall_time_utc``.
+        """
         duckdb = _require_duckdb()
-        summary, manifest = self._read_run_meta(run_dir)
-        anon_mode = str(
-            summary.get("anonymize_mode") or (manifest or {}).get("anonymize_mode") or "none"
-        )
         con = duckdb.connect(":memory:")
         con.execute("SET autoload_known_extensions = false")
         con.execute("SET autoinstall_known_extensions = false")
         con.execute(f"SET memory_limit = '{self.memory_limit}'")
         con.execute(f"SET threads = {self.threads}")
         con.execute("SET allowed_directories = []")
+        # Show times in UTC, and read a time without an offset as UTC.
+        con.execute("SET TimeZone = 'UTC'")
 
         views: list[str] = []
+        window = (scope.start, scope.end) if scope.camera_id is not None else None
+        wall_filter = (
+            ""
+            if window is None
+            else f" WHERE wall_time_utc >= {_sql_ts(window[0])} AND wall_time_utc < {_sql_ts(window[1])}"
+        )
 
-        def _register_parquet_view(name: str, paths: list[Path]) -> None:
-            valid = [p.resolve() for p in paths if p.is_file() and p.resolve().is_relative_to(run_dir)]
-            if not valid:
-                return
-            schemas: list[pa.Schema] = []
+        def _readable(paths: list[Path], run_dir: Path) -> tuple[list[Path], list[pa.Schema]]:
             live_paths: list[Path] = []
-            for p in valid:
+            schemas: list[pa.Schema] = []
+            for p in dict.fromkeys(p.resolve() for p in paths):
+                if not (p.is_file() and p.is_relative_to(run_dir)):
+                    continue
                 try:
                     # Read Parquet footer metadata only (kilobytes, zero row data).
                     schemas.append(pq.read_schema(p))
                     live_paths.append(p)
                 except FileNotFoundError:
                     continue
-            if not live_paths:
-                return
-            unified_schema = (
-                schemas[0]
-                if len(schemas) == 1
-                else pa.unify_schemas(schemas, promote_options="default")
+            return live_paths, schemas
+
+        def _register_dataset(table: str, paths: list[Path], schemas: list[pa.Schema], base: pa.Schema | None) -> None:
+            unified = pa.unify_schemas(
+                [base, *schemas] if base is not None else schemas, promote_options="default"
             )
             # Register a lazy PyArrow Dataset over the exact allowlisted files so DuckDB
             # pushes projections/filters down without preloading history into RAM, while
             # keeping DuckDB external filesystem access completely disabled.
-            dataset = ds.dataset(live_paths, format="parquet", schema=unified_schema)
-            tbl_name = f"_{name}_ds"
-            con.register(tbl_name, dataset)
-            con.execute(f"CREATE VIEW {name} AS SELECT * FROM {tbl_name}")
-            views.append(name)
+            con.register(table, ds.dataset(paths, format="parquet", schema=unified))
 
-        # Single-camera tracks (single file or live rolling segments)
-        track_files: list[Path] = []
-        if (run_dir / "tracks.parquet").is_file():
-            track_files.append(run_dir / "tracks.parquet")
-        if manifest and "tracks" in manifest.get("segments", {}):
-            track_files.extend(run_dir / rel for rel in manifest["segments"]["tracks"])
-        else:
-            track_files.extend(sorted((run_dir / "segments").glob("tracks_*.parquet")))
-        _register_parquet_view("tracks", list(dict.fromkeys(track_files)))
+        def _register_rows(name: str, rows: list[dict[str, Any]]) -> None:
+            if rows:
+                con.register(f"_{name}_tbl", pa.Table.from_pylist(rows))
+                con.execute(f"CREATE VIEW {name} AS SELECT * FROM _{name}_tbl")
+                views.append(name)
 
-        # Multi-camera world_tracks
-        world_files: list[Path] = []
-        if (run_dir / "world_tracks.parquet").is_file():
-            world_files.append(run_dir / "world_tracks.parquet")
-        if manifest and "world_tracks" in manifest.get("segments", {}):
-            world_files.extend(run_dir / rel for rel in manifest["segments"]["world_tracks"])
-        else:
-            world_files.extend(sorted((run_dir / "segments").glob("world_tracks_*.parquet")))
-        _register_parquet_view("world_tracks", list(dict.fromkeys(world_files)))
-
-        # Multi-camera camera_tracks
-        cam_files: list[Path] = []
-        if (run_dir / "camera_tracks.parquet").is_file():
-            cam_files.append(run_dir / "camera_tracks.parquet")
-        cam_seg_dir = run_dir / "camera_segments" / "segments"
-        if cam_seg_dir.is_dir():
-            cam_files.extend(sorted(cam_seg_dir.glob("camera_tracks_*.parquet")))
-        _register_parquet_view("camera_tracks", list(dict.fromkeys(cam_files)))
-
-        # Immutable id_aliases (rolling live merges) -> resolve tracks_canonical view
-        alias_files = (
-            [run_dir / rel for rel in manifest["segments"].get("id_aliases", [])]
-            if manifest
-            else sorted((run_dir / "segments").glob("id_aliases_*.jsonl"))
-        )
-        aliases = _load_jsonl(alias_files)
-        if aliases:
-            con.register("_id_aliases_tbl", pa.Table.from_pylist(aliases))
-            con.execute("CREATE VIEW id_aliases AS SELECT * FROM _id_aliases_tbl")
-            views.append("id_aliases")
-            if "tracks" in views:
-                con.execute(
-                    """
-                    CREATE VIEW tracks_canonical AS
-                    SELECT
-                        t.* EXCLUDE (track_id),
-                        COALESCE(a.canonical_track_id, t.track_id) AS track_id,
-                        t.track_id AS raw_track_id
-                    FROM tracks t
-                    LEFT JOIN (
-                        SELECT raw_track_id, LAST(canonical_track_id) AS canonical_track_id
-                        FROM id_aliases
-                        GROUP BY raw_track_id
-                    ) a ON t.track_id = a.raw_track_id
-                    """
-                )
-                views.append("tracks_canonical")
-
-        # Events (events.json + rolling segments/events_*.jsonl)
+        track_selects: list[str] = []
+        alias_rows: list[dict[str, Any]] = []
         events_rows: list[dict[str, Any]] = []
-        if manifest and manifest.get("segments", {}).get("events"):
-            events_rows.extend(_load_jsonl([run_dir / rel for rel in manifest["segments"]["events"]]))
-        elif (run_dir / "events.json").is_file():
-            raw_ev = json.loads((run_dir / "events.json").read_text(encoding="utf-8"))
-            if isinstance(raw_ev, list):
-                events_rows.extend(raw_ev)
-        if events_rows:
-            norm_events = [
-                {
-                    "frame_idx": int(e.get("frame_idx", e.get("tick_idx", 0))),
-                    "timestamp_s": float(e.get("timestamp_s", 0.0)),
-                    "wall_time_utc": _parse_utc(e.get("wall_time_utc")),
-                    "type": str(e.get("type", "event")),
-                    "line": e.get("line"),
-                    "direction": e.get("direction"),
-                    "track_id": None if e.get("track_id") is None else int(e["track_id"]),
-                    "class_name": e.get("class_name"),
-                    "payload_json": json.dumps(e),
-                }
-                for e in events_rows
-            ]
-            con.register("_events_tbl", pa.Table.from_pylist(norm_events))
-            con.execute("CREATE VIEW events AS SELECT * FROM _events_tbl")
-            views.append("events")
+        card_rows: dict[tuple[str, int], dict[str, Any]] = {}
+        for i, ref in enumerate(scope.runs):
+            summary, manifest = self._read_run_meta(ref.run_dir)
+            segments = (manifest or {}).get("segments", {})
+            anon_mode = str(
+                summary.get("anonymize_mode") or (manifest or {}).get("anonymize_mode") or "none"
+            )
+            ids = {"run_id": ref.run_id, "camera_id": ref.camera_id}
 
-        # Track cards (active track_cards.json + retired segments/cards_*.jsonl; strip embeddings & anonymized thumbs)
-        card_rows: list[dict[str, Any]] = []
-        if manifest and manifest.get("segments", {}).get("cards"):
-            card_rows.extend(_load_jsonl([run_dir / rel for rel in manifest["segments"]["cards"]]))
-        if (run_dir / "track_cards.json").is_file():
-            payload = json.loads((run_dir / "track_cards.json").read_text(encoding="utf-8"))
-            card_rows.extend(payload.get("cards", []))
-        if card_rows:
-            dedup_cards: dict[int, dict[str, Any]] = {}
-            for c in card_rows:
+            # Single-camera tracks (single file or live rolling segments)
+            track_files = [ref.run_dir / "tracks.parquet"]
+            track_files.extend(_segment_paths(ref.run_dir, manifest, "tracks", window))
+            live_paths, schemas = _readable(track_files, ref.run_dir)
+            if live_paths:
+                _register_dataset(f"_tracks_{i}_ds", live_paths, schemas, PARQUET_SCHEMA)
+                until = "" if ref.until is None else f" AND wall_time_utc <= {_sql_ts(ref.until)}"
+                track_selects.append(
+                    f"SELECT {_sql_str(ref.run_id)} AS run_id, {_sql_str(ref.camera_id)} AS camera_id, "
+                    f"* FROM _tracks_{i}_ds{wall_filter}{until}"
+                )
+
+            # Immutable id_aliases (rolling live merges); kept whole, since a merge made before
+            # the window still renames tracks inside it.
+            alias_files = (
+                [ref.run_dir / rel for rel in segments.get("id_aliases", [])]
+                if manifest
+                else sorted((ref.run_dir / "segments").glob("id_aliases_*.jsonl"))
+            )
+            alias_rows.extend({**ids, **a} for a in _load_jsonl(alias_files))
+
+            # Events (events.json + rolling segments/events_*.jsonl)
+            run_events: list[dict[str, Any]] = []
+            if manifest and segments.get("events"):
+                run_events.extend(_load_jsonl(_segment_paths(ref.run_dir, manifest, "events", window)))
+            elif (ref.run_dir / "events.json").is_file():
+                raw_ev = json.loads((ref.run_dir / "events.json").read_text(encoding="utf-8"))
+                if isinstance(raw_ev, list):
+                    run_events.extend(raw_ev)
+            for e in run_events:
+                wall = _parse_utc(e.get("wall_time_utc"))
+                if window is not None and (
+                    wall is None
+                    or not window[0] <= wall < window[1]
+                    or (ref.until is not None and wall > ref.until)
+                ):
+                    continue
+                events_rows.append(
+                    {
+                        **ids,
+                        "frame_idx": int(e.get("frame_idx", e.get("tick_idx", 0))),
+                        "timestamp_s": float(e.get("timestamp_s", 0.0)),
+                        "wall_time_utc": wall,
+                        "type": str(e.get("type", "event")),
+                        "line": e.get("line"),
+                        "direction": e.get("direction"),
+                        "track_id": None if e.get("track_id") is None else int(e["track_id"]),
+                        "class_name": e.get("class_name"),
+                        "payload_json": json.dumps(e),
+                    }
+                )
+
+            # Track cards (active track_cards.json + retired segments/cards_*.jsonl; strip
+            # embeddings & anonymized thumbs)
+            cards: list[dict[str, Any]] = []
+            if manifest and segments.get("cards"):
+                cards.extend(_load_jsonl([ref.run_dir / rel for rel in segments["cards"]]))
+            if (ref.run_dir / "track_cards.json").is_file():
+                payload = json.loads((ref.run_dir / "track_cards.json").read_text(encoding="utf-8"))
+                cards.extend(payload.get("cards", []))
+            for c in cards:
                 tid = int(c["track_id"])
-                dedup_cards[tid] = {
+                card_rows[(ref.run_id, tid)] = {
+                    **ids,
                     "track_id": tid,
                     "class_name": str(c.get("class_name", "")),
                     "first_frame": int(c.get("first_frame", 0)),
@@ -376,9 +601,52 @@ class TrackflowQueryService:
                     "zones_visited": json.dumps(c.get("zones_visited", [])),
                     "dwell_seconds_json": json.dumps(c.get("dwell_seconds", {})),
                 }
-            con.register("_track_cards_tbl", pa.Table.from_pylist(list(dedup_cards.values())))
-            con.execute("CREATE VIEW track_cards AS SELECT * FROM _track_cards_tbl")
-            views.append("track_cards")
+
+        if track_selects:
+            con.execute("CREATE VIEW tracks AS " + " UNION ALL BY NAME ".join(track_selects))
+            views.append("tracks")
+
+        # Multi-camera runs are queried one run at a time.
+        if scope.camera_id is None:
+            run_dir = scope.runs[0].run_dir
+            _, manifest = self._read_run_meta(run_dir)
+            segments = (manifest or {}).get("segments", {})
+            world_files = [run_dir / "world_tracks.parquet"]
+            if manifest and "world_tracks" in segments:
+                world_files.extend(run_dir / rel for rel in segments["world_tracks"])
+            else:
+                world_files.extend(sorted((run_dir / "segments").glob("world_tracks_*.parquet")))
+            cam_files = [run_dir / "camera_tracks.parquet"]
+            cam_seg_dir = run_dir / "camera_segments" / "segments"
+            if cam_seg_dir.is_dir():
+                cam_files.extend(sorted(cam_seg_dir.glob("camera_tracks_*.parquet")))
+            for name, files in (("world_tracks", world_files), ("camera_tracks", cam_files)):
+                live_paths, schemas = _readable(files, run_dir)
+                if live_paths:
+                    _register_dataset(f"_{name}_ds", live_paths, schemas, None)
+                    con.execute(f"CREATE VIEW {name} AS SELECT * FROM _{name}_ds")
+                    views.append(name)
+
+        _register_rows("id_aliases", alias_rows)
+        if "id_aliases" in views and "tracks" in views:
+            con.execute(
+                """
+                CREATE VIEW tracks_canonical AS
+                SELECT
+                    t.* EXCLUDE (track_id),
+                    COALESCE(a.canonical_track_id, t.track_id) AS track_id,
+                    t.track_id AS raw_track_id
+                FROM tracks t
+                LEFT JOIN (
+                    SELECT run_id, raw_track_id, LAST(canonical_track_id) AS canonical_track_id
+                    FROM id_aliases
+                    GROUP BY run_id, raw_track_id
+                ) a ON t.run_id = a.run_id AND t.track_id = a.raw_track_id
+                """
+            )
+            views.append("tracks_canonical")
+        _register_rows("events", events_rows)
+        _register_rows("track_cards", list(card_rows.values()))
 
         # Lock down external file access and configuration after views are bound.
         con.execute("SET enable_external_access = false")
@@ -411,12 +679,10 @@ class TrackflowQueryService:
         finally:
             timer.cancel()
 
-    def _with_sandboxed_connection(
-        self, run_dir: Path, fn: Any, *, retries: int = 1
-    ) -> Any:
+    def _with_sandboxed_connection(self, scope: _Scope, fn: Any, *, retries: int = 1) -> Any:
         """Run ``fn(con, views)`` and retry once if concurrent rolling eviction removes a segment."""
         for attempt in range(retries + 1):
-            con, views = self._open_sandboxed_connection(run_dir)
+            con, views = self._open_sandboxed_connection(scope)
             try:
                 return fn(con, views)
             except Exception as exc:
@@ -492,15 +758,53 @@ class TrackflowQueryService:
             cameras.append(camera)
         return cameras
 
+    def describe_schema(
+        self, run_id: str | None = None, camera_id: str | None = None
+    ) -> dict[str, Any]:
+        """Views, columns, types and one-line meanings for a run, or a camera's newest run."""
+        if (run_id is None) == (camera_id is None):
+            raise ValueError("Pass either run_id or camera_id.")
+        if camera_id is not None:
+            run_dir, _ = max(
+                self._camera_runs(camera_id), key=lambda r: str(r[1].get("start_wall_time_utc"))
+            )
+            run_id = self._rel(run_dir)
+        scope = self._scope(run_id, None, None, None)
+
+        def _exec(con: Any, views: list[str]) -> dict[str, Any]:
+            described: dict[str, Any] = {}
+            for view in views:
+                described[view] = [
+                    {
+                        "column": col,
+                        "type": col_type,
+                        "description": _VIEW_COLUMN_DOCS.get(view, {}).get(col)
+                        or _VIEW_COLUMN_DOCS["*"].get(col)
+                        or TRACK_COLUMN_DOCS.get(col),
+                    }
+                    for col, col_type, *_ in con.execute(f"DESCRIBE {view}").fetchall()
+                ]
+            return described
+
+        return {
+            **({"camera_id": camera_id} if camera_id is not None else {}),
+            "run_id": run_id,
+            "views": self._with_sandboxed_connection(scope, _exec),
+            "notes": _SCHEMA_NOTES,
+        }
+
     def query_sql(
         self,
-        run_id: str,
+        run_id: str | None,
         sql: str,
         *,
+        camera_id: str | None = None,
+        min_wall_time_utc: str | None = None,
+        max_wall_time_utc: str | None = None,
         limit: int = 200,
         timeout_s: float | None = None,
     ) -> dict[str, Any]:
-        """Run a read-only DuckDB SQL query against a run's sandboxed views."""
+        """Run a read-only DuckDB SQL query against a run's (or a camera window's) views."""
         cleaned = sql.strip().rstrip(";").strip()
         if not cleaned or not _READONLY_SQL_START_RE.match(cleaned):
             raise ValueError("Only read-only SELECT/WITH/EXPLAIN/DESCRIBE/SHOW queries are allowed.")
@@ -509,7 +813,7 @@ class TrackflowQueryService:
             raise ValueError("Multi-statement SQL queries are forbidden.")
         row_cap = min(_MAX_SQL_LIMIT, max(1, int(limit)))
 
-        run_dir = self._resolve_run_dir(run_id)
+        scope = self._scope(run_id, camera_id, min_wall_time_utc, max_wall_time_utc)
         wrapped = (
             f"SELECT * FROM ({cleaned}) AS _tf_q LIMIT {row_cap + 1}"
             if cleaned.upper().startswith(("SELECT", "WITH"))
@@ -521,7 +825,7 @@ class TrackflowQueryService:
             truncated = len(rows) > row_cap
             rows = rows[:row_cap]
             return {
-                "run_id": run_id,
+                **scope.describe(),
                 "available_views": views,
                 "columns": cols,
                 "row_count": len(rows),
@@ -531,12 +835,13 @@ class TrackflowQueryService:
                 ],
             }
 
-        return self._with_sandboxed_connection(run_dir, _exec)
+        return self._with_sandboxed_connection(scope, _exec)
 
     def query_dwell(
         self,
-        run_id: str,
+        run_id: str | None = None,
         *,
+        camera_id: str | None = None,
         zone: str | None = None,
         class_name: str | None = None,
         min_timestamp_s: float | None = None,
@@ -544,37 +849,58 @@ class TrackflowQueryService:
         min_wall_time_utc: str | None = None,
         max_wall_time_utc: str | None = None,
     ) -> dict[str, Any]:
-        """Parameterized dwell-time & occupancy query (deduplicated via world_tracks on multi-cam)."""
-        run_dir = self._resolve_run_dir(run_id)
-        summary, manifest = self._read_run_meta(run_dir)
+        """Parameterized dwell-time & occupancy query (deduplicated via world_tracks on multi-cam).
+
+        Tracks are told apart by ``(run_id, track_id)``, so a camera window that spans a restart
+        never merges two people who got the same ID in different runs.
+        """
+        scope = self._scope(run_id, camera_id, min_wall_time_utc, max_wall_time_utc)
+        run_meta = {ref.run_id: self._read_run_meta(ref.run_dir) for ref in scope.runs}
+        summary, manifest = run_meta[scope.runs[0].run_id] if scope.camera_id is None else ({}, None)
+        summary_totals = (
+            None
+            if scope.camera_id is not None
+            else (
+                summary.get("zone_dwell_totals_s")
+                or (manifest or {}).get("zone_dwell_totals_s")
+                or {}
+            )
+        )
+
+        def _frame_dt(meta: tuple[dict[str, Any], dict[str, Any] | None]) -> float:
+            run_summary, run_manifest = meta
+            src_fps = float(run_summary.get("source_fps") or 30.0)
+            stride = max(
+                1, int(run_summary.get("frame_stride") or (run_manifest or {}).get("frame_stride") or 1)
+            )
+            return stride / max(src_fps, 1e-3)
 
         def _exec_dwell(con: Any, views: list[str]) -> dict[str, Any]:
             if "world_tracks" in views:
                 table = "world_tracks"
-                id_col = "global_track_id"
-                default_dt = float(summary.get("avg_tick_dt_s") or 0.1)
-            elif "tracks_canonical" in views:
-                table = "tracks_canonical"
-                id_col = "track_id"
-                src_fps = float(summary.get("source_fps") or 30.0)
-                stride = max(1, int(summary.get("frame_stride") or 1))
-                default_dt = stride / max(src_fps, 1e-3)
-            elif "tracks" in views:
-                table = "tracks"
-                id_col = "track_id"
-                src_fps = float(summary.get("source_fps") or 30.0)
-                stride = max(1, int(summary.get("frame_stride") or 1))
-                default_dt = stride / max(src_fps, 1e-3)
+                partition = "global_track_id"
+                entity = "global_track_id"
+                default_dt = str(float(summary.get("avg_tick_dt_s") or 0.1))
+            elif "tracks_canonical" in views or "tracks" in views:
+                table = "tracks_canonical" if "tracks_canonical" in views else "tracks"
+                partition = "run_id, track_id"
+                entity = "run_id || '#' || CAST(track_id AS VARCHAR)"
+                # The time credited to a track's first observation in a zone is one frame of
+                # its own run.
+                default_dt = (
+                    "CASE run_id "
+                    + " ".join(
+                        f"WHEN {_sql_str(rid)} THEN {_frame_dt(meta)!r}"
+                        for rid, meta in run_meta.items()
+                    )
+                    + " END"
+                )
             else:
                 return {
-                    "run_id": run_id,
+                    **scope.describe(),
                     "source_table": None,
                     "zones": [],
-                    "summary_zone_dwell_totals_s": (
-                        summary.get("zone_dwell_totals_s")
-                        or (manifest or {}).get("zone_dwell_totals_s")
-                        or {}
-                    ),
+                    "summary_zone_dwell_totals_s": summary_totals,
                 }
 
             col_names = {row[0] for row in con.execute(f"DESCRIBE {table}").fetchall()}
@@ -592,16 +918,15 @@ class TrackflowQueryService:
             if max_timestamp_s is not None:
                 time_clauses.append("timestamp_s <= ?")
                 time_params.append(float(max_timestamp_s))
-            if min_wall_time_utc is not None:
-                if "wall_time_utc" not in col_names:
-                    raise ValueError(f"Run {run_id!r} has no wall_time_utc column.")
-                time_clauses.append("wall_time_utc >= CAST(? AS TIMESTAMPTZ)")
-                time_params.append(min_wall_time_utc)
-            if max_wall_time_utc is not None:
-                if "wall_time_utc" not in col_names:
-                    raise ValueError(f"Run {run_id!r} has no wall_time_utc column.")
-                time_clauses.append("wall_time_utc <= CAST(? AS TIMESTAMPTZ)")
-                time_params.append(max_wall_time_utc)
+            # A camera scope's views are already cut to its window.
+            if scope.camera_id is None:
+                for bound, op in ((min_wall_time_utc, ">="), (max_wall_time_utc, "<=")):
+                    if bound is None:
+                        continue
+                    if "wall_time_utc" not in col_names:
+                        raise ValueError(f"Run {run_id!r} has no wall_time_utc column.")
+                    time_clauses.append(f"wall_time_utc {op} CAST(? AS TIMESTAMPTZ)")
+                    time_params.append(bound)
 
             base_where = ("WHERE " + " AND ".join(time_clauses)) if time_clauses else ""
             zone_clauses = ["zone IS NOT NULL"]
@@ -615,13 +940,14 @@ class TrackflowQueryService:
                 WITH lagged AS (
                     SELECT
                         zone,
-                        {id_col} AS entity_id,
+                        {entity} AS entity_id,
+                        {default_dt} AS default_dt,
                         timestamp_s,
                         LAG(timestamp_s) OVER (
-                            PARTITION BY {id_col} ORDER BY timestamp_s
+                            PARTITION BY {partition} ORDER BY timestamp_s
                         ) AS prev_ts,
                         LAG(zone) OVER (
-                            PARTITION BY {id_col} ORDER BY timestamp_s
+                            PARTITION BY {partition} ORDER BY timestamp_s
                         ) AS prev_zone
                     FROM {table}
                     {base_where}
@@ -632,7 +958,7 @@ class TrackflowQueryService:
                         entity_id,
                         timestamp_s,
                         CASE
-                            WHEN prev_ts IS NULL OR prev_zone IS DISTINCT FROM zone THEN ?
+                            WHEN prev_ts IS NULL OR prev_zone IS DISTINCT FROM zone THEN default_dt
                             ELSE LEAST(2.0, GREATEST(0.0, timestamp_s - prev_ts))
                         END AS obs_dt_s
                     FROM lagged
@@ -649,28 +975,23 @@ class TrackflowQueryService:
                 GROUP BY zone
                 ORDER BY total_dwell_s DESC
             """
-            cols, rows = self._run_with_timeout(
-                con, sql, [*time_params, default_dt, *zone_params]
-            )
+            cols, rows = self._run_with_timeout(con, sql, [*time_params, *zone_params])
             return {
-                "run_id": run_id,
+                **scope.describe(),
                 "source_table": table,
                 "zones": [
                     {c: _json_safe(v) for c, v in zip(cols, r, strict=True)} for r in rows
                 ],
-                "summary_zone_dwell_totals_s": (
-                    summary.get("zone_dwell_totals_s")
-                    or (manifest or {}).get("zone_dwell_totals_s")
-                    or {}
-                ),
+                "summary_zone_dwell_totals_s": summary_totals,
             }
 
-        return self._with_sandboxed_connection(run_dir, _exec_dwell)
+        return self._with_sandboxed_connection(scope, _exec_dwell)
 
     def query_line_counts(
         self,
-        run_id: str,
+        run_id: str | None = None,
         *,
+        camera_id: str | None = None,
         line_name: str | None = None,
         bucket_seconds: float | None = None,
         min_wall_time_utc: str | None = None,
@@ -680,17 +1001,13 @@ class TrackflowQueryService:
 
         ``min_wall_time_utc`` (inclusive) and ``max_wall_time_utc`` (exclusive) limit
         ``crossings`` to a clock-time window, so consecutive windows never count a crossing twice.
+        With ``camera_id``, ``crossings`` add up every run of the camera in the window, buckets
+        start at ``min_wall_time_utc``, and there are no run ``totals``.
         """
-        run_dir = self._resolve_run_dir(run_id)
-        summary, manifest = self._read_run_meta(run_dir)
-        totals = (
-            summary.get("world_line_counts")
-            or summary.get("line_counts")
-            or (manifest or {}).get("line_counts")
-            or {}
-        )
-        if line_name is not None:
-            totals = {k: v for k, v in totals.items() if k == line_name}
+        scope = self._scope(run_id, camera_id, min_wall_time_utc, max_wall_time_utc)
+        by_camera = scope.camera_id is not None
+        if by_camera and bucket_seconds is not None and bucket_seconds <= 0:
+            raise ValueError("bucket_seconds must be positive.")
 
         def _exec_lines(con: Any, views: list[str]) -> list[dict[str, Any]]:
             if "events" not in views:
@@ -700,7 +1017,7 @@ class TrackflowQueryService:
             if line_name is not None:
                 clauses.append("line = ?")
                 params.append(line_name)
-            if min_wall_time_utc is not None or max_wall_time_utc is not None:
+            if not by_camera and (min_wall_time_utc is not None or max_wall_time_utc is not None):
                 untimed = con.execute(
                     "SELECT count(*) FROM events WHERE type = 'line_crossed' "
                     "AND wall_time_utc IS NULL"
@@ -710,20 +1027,50 @@ class TrackflowQueryService:
                         f"Run {run_id!r} records no wall_time_utc on line crossings (a recorded "
                         "file or an older version), so it can't be filtered by clock time."
                     )
-            if min_wall_time_utc is not None:
-                clauses.append("wall_time_utc >= CAST(? AS TIMESTAMPTZ)")
-                params.append(min_wall_time_utc)
-            if max_wall_time_utc is not None:
-                clauses.append("wall_time_utc < CAST(? AS TIMESTAMPTZ)")
-                params.append(max_wall_time_utc)
+                if min_wall_time_utc is not None:
+                    clauses.append("wall_time_utc >= CAST(? AS TIMESTAMPTZ)")
+                    params.append(min_wall_time_utc)
+                if max_wall_time_utc is not None:
+                    clauses.append("wall_time_utc < CAST(? AS TIMESTAMPTZ)")
+                    params.append(max_wall_time_utc)
             where_sql = " AND ".join(clauses)
+            counts = """
+                SUM(CASE WHEN direction = 'in' THEN 1 ELSE 0 END) AS count_in,
+                SUM(CASE WHEN direction = 'out' THEN 1 ELSE 0 END) AS count_out
+            """
+            if bucket_seconds is not None and bucket_seconds > 0 and by_camera:
+                assert scope.start is not None
+                sql = f"""
+                    SELECT
+                        line,
+                        CAST(FLOOR((epoch(wall_time_utc) - ?) / ?) AS BIGINT) AS bucket,
+                        {counts}
+                    FROM events
+                    WHERE {where_sql}
+                    GROUP BY line, bucket
+                    ORDER BY bucket ASC, line ASC
+                """
+                start_epoch = scope.start.timestamp()
+                _, rows = self._run_with_timeout(
+                    con, sql, [start_epoch, float(bucket_seconds), *params]
+                )
+                return [
+                    {
+                        "line": line,
+                        "bucket_start_utc": _iso_z(
+                            datetime.fromtimestamp(start_epoch + bucket * bucket_seconds, timezone.utc)
+                        ),
+                        "count_in": int(count_in),
+                        "count_out": int(count_out),
+                    }
+                    for line, bucket, count_in, count_out in rows
+                ]
             if bucket_seconds is not None and bucket_seconds > 0:
                 sql = f"""
                     SELECT
                         line,
                         CAST(FLOOR(timestamp_s / ?) * ? AS DOUBLE) AS bucket_start_s,
-                        SUM(CASE WHEN direction = 'in' THEN 1 ELSE 0 END) AS count_in,
-                        SUM(CASE WHEN direction = 'out' THEN 1 ELSE 0 END) AS count_out
+                        {counts}
                     FROM events
                     WHERE {where_sql}
                     GROUP BY line, bucket_start_s
@@ -734,10 +1081,7 @@ class TrackflowQueryService:
                 )
             else:
                 sql = f"""
-                    SELECT
-                        line,
-                        SUM(CASE WHEN direction = 'in' THEN 1 ELSE 0 END) AS count_in,
-                        SUM(CASE WHEN direction = 'out' THEN 1 ELSE 0 END) AS count_out
+                    SELECT line, {counts}
                     FROM events
                     WHERE {where_sql}
                     GROUP BY line
@@ -746,12 +1090,23 @@ class TrackflowQueryService:
                 cols, rows = self._run_with_timeout(con, sql, params)
             return [{c: _json_safe(v) for c, v in zip(cols, r, strict=True)} for r in rows]
 
-        buckets = self._with_sandboxed_connection(run_dir, _exec_lines)
+        crossings = self._with_sandboxed_connection(scope, _exec_lines)
+        if by_camera:
+            return {**scope.describe(), "crossings": crossings}
 
+        summary, manifest = self._read_run_meta(scope.runs[0].run_dir)
+        totals = (
+            summary.get("world_line_counts")
+            or summary.get("line_counts")
+            or (manifest or {}).get("line_counts")
+            or {}
+        )
+        if line_name is not None:
+            totals = {k: v for k, v in totals.items() if k == line_name}
         return {
-            "run_id": run_id,
+            **scope.describe(),
             "totals": totals,
-            "crossings": buckets,
+            "crossings": crossings,
             "closed_through_utc": (manifest or {}).get("closed_through_utc"),
         }
 
@@ -896,7 +1251,9 @@ class TrackflowQueryService:
                         )
                 return out
 
-            stored_boxes_by_frame = self._with_sandboxed_connection(run_dir, _load_boxes)
+            stored_boxes_by_frame = self._with_sandboxed_connection(
+                self._scope(run_id, None, None, None), _load_boxes
+            )
 
         # Sanitize output filename strictly inside export_dir.
         if output_name is None:
@@ -999,8 +1356,15 @@ def create_mcp_server(
         return service.list_runs()
 
     @mcp.tool()
+    def describe_schema(run_id: str | None = None, camera_id: str | None = None) -> dict[str, Any]:
+        """Views, columns, types and the meaning of each column for a run (or a camera's newest
+        run), plus the rules for reading them. Call it before writing query_sql."""
+        return service.describe_schema(run_id, camera_id)
+
+    @mcp.tool()
     def query_dwell(
-        run_id: str,
+        run_id: str | None = None,
+        camera_id: str | None = None,
         zone: str | None = None,
         class_name: str | None = None,
         min_timestamp_s: float | None = None,
@@ -1008,9 +1372,14 @@ def create_mcp_server(
         min_wall_time_utc: str | None = None,
         max_wall_time_utc: str | None = None,
     ) -> dict[str, Any]:
-        """Query per-zone dwell time and unique track occupancy (deduplicated on multi-cam runs)."""
+        """Query per-zone dwell time and unique track occupancy (deduplicated on multi-cam runs).
+
+        Pass run_id for one run, or camera_id with min_wall_time_utc (and optionally
+        max_wall_time_utc, default now) to cover every --roll-seconds run of that camera in the
+        UTC window [min, max). coverage lists the parts of the window some run recorded."""
         return service.query_dwell(
             run_id,
+            camera_id=camera_id,
             zone=zone,
             class_name=class_name,
             min_timestamp_s=min_timestamp_s,
@@ -1030,7 +1399,8 @@ def create_mcp_server(
 
     @mcp.tool()
     def query_line_counts(
-        run_id: str,
+        run_id: str | None = None,
+        camera_id: str | None = None,
         line_name: str | None = None,
         bucket_seconds: float | None = None,
         min_wall_time_utc: str | None = None,
@@ -1038,12 +1408,16 @@ def create_mcp_server(
     ) -> dict[str, Any]:
         """Query directional line-crossing counts (in/out) with optional time bucketing.
 
-        totals cover the whole run so far. crossings can be limited to a UTC window
-        [min_wall_time_utc, max_wall_time_utc), e.g. "2026-12-04T14:00:00Z". On a live run,
-        only data before closed_through_utc is final: keep max_wall_time_utc at or below it and
-        the same window always returns the same counts."""
+        With run_id: totals cover the whole run so far, and crossings can be limited to a UTC
+        window [min_wall_time_utc, max_wall_time_utc), e.g. "2026-12-04T14:00:00Z".
+        With camera_id and min_wall_time_utc (max defaults to now): crossings add up every
+        --roll-seconds run of the camera in the window, even across restarts, and buckets start
+        at min_wall_time_utc. coverage lists the parts of the window some run recorded; outside
+        it the count is unknown, not zero. Only data before closed_through_utc is final: keep
+        max_wall_time_utc at or below it and the same window always returns the same counts."""
         return service.query_line_counts(
             run_id,
+            camera_id=camera_id,
             line_name=line_name,
             bucket_seconds=bucket_seconds,
             min_wall_time_utc=min_wall_time_utc,
@@ -1052,13 +1426,27 @@ def create_mcp_server(
 
     @mcp.tool()
     def query_sql(
-        run_id: str,
         sql: str,
+        run_id: str | None = None,
+        camera_id: str | None = None,
+        min_wall_time_utc: str | None = None,
+        max_wall_time_utc: str | None = None,
         limit: int = 200,
         timeout_s: float = 5.0,
     ) -> dict[str, Any]:
-        """Run a read-only sandboxed DuckDB SQL query against a run's registered views."""
-        return service.query_sql(run_id, sql, limit=limit, timeout_s=timeout_s)
+        """Run a read-only sandboxed DuckDB SQL query against a run's views, or against a
+        camera's --roll-seconds runs cut to the UTC window [min_wall_time_utc,
+        max_wall_time_utc) (camera_id needs min_wall_time_utc; max defaults to now). Views carry
+        run_id and camera_id; a track is (run_id, track_id). describe_schema lists the columns."""
+        return service.query_sql(
+            run_id,
+            sql,
+            camera_id=camera_id,
+            min_wall_time_utc=min_wall_time_utc,
+            max_wall_time_utc=max_wall_time_utc,
+            limit=limit,
+            timeout_s=timeout_s,
+        )
 
     @mcp.tool()
     def search_tracks(
