@@ -376,6 +376,7 @@ def test_mcp_fastmcp_server_registers_all_tools_and_cli_help(tmp_path: Path) -> 
     server = create_mcp_server(tmp_path)
     tool_names = {t.name for t in server._tool_manager.list_tools()}
     assert tool_names == {
+        "describe_schema",
         "list_runs",
         "live_status",
         "query_dwell",

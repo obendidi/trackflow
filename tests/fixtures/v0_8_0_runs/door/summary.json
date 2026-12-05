@@ -1,0 +1,54 @@
+{
+  "source": "walker.mp4",
+  "model": "Walker",
+  "model_revision": null,
+  "precision": null,
+  "tracking_threshold": 0.45,
+  "tracker": "bytetrack",
+  "postprocessed": false,
+  "device": "custom",
+  "total_frames": 40,
+  "processed_frames": 40,
+  "source_fps": 10.0,
+  "frame_stride": 1,
+  "avg_fps": 4601.89,
+  "avg_inference_ms": 0.0,
+  "avg_tracking_ms": 0.02,
+  "total_detections": 40,
+  "total_track_observations": 37,
+  "unique_tracks": 4,
+  "recovered_tracks": 0,
+  "reid_merges": 0,
+  "elapsed_s": 0.009,
+  "frame_width": 100,
+  "frame_height": 100,
+  "classes": [
+    "person"
+  ],
+  "query": null,
+  "anonymize_mode": "none",
+  "output_files": {
+    "manifest": "door/manifest.json",
+    "track_cards": "door/track_cards.json",
+    "events": "door/events.json",
+    "summary": "door/summary.json"
+  },
+  "zone_dwell_totals_s": {},
+  "line_counts": {
+    "door": {
+      "in": 2,
+      "out": 2
+    }
+  },
+  "start_wall_time_utc": "2026-12-05T12:18:26.672816Z",
+  "stream_health": {
+    "reconnect_count": 0,
+    "dropped_frames": 0,
+    "delivered_frames": 40,
+    "generation": 1,
+    "connected": false,
+    "last_frame_age_s": 0.0,
+    "last_disconnect_reason": "eof_or_drop",
+    "recent_recoveries_s": []
+  }
+}

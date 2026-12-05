@@ -13,9 +13,14 @@ Notable changes in each release. The format follows [Keep a Changelog](https://k
 - `--camera-id` for `trackflow run` (`run(camera_id=...)`) names the camera in `manifest.json` and `status.json`, so the run folders written by each restart can be grouped. It defaults to the output folder name.
 - An `observed` column on every track row: `false` when post-processing (`--postprocess` or `--postprocess-mode stream`) filled the box in between detections, `true` when it comes from a detection in that frame. This separates "visible at that moment" from "present".
 - `manifest.json` lists the earliest and latest `wall_time_utc` of each retained segment file under `segment_times`, so a reader can skip segments outside a time window.
+- MCP queries across a camera's restarts: `query_line_counts`, `query_dwell` and `query_sql` take `camera_id` with `min_wall_time_utc` (and `max_wall_time_utc`, default now) instead of `run_id`. They read every `--roll-seconds` run of that camera, cut to the window and to each run's `closed_through_utc`, and return the runs used and `coverage`, the parts of the window some run recorded, so time when the camera was down shows as missing rather than zero. Line-count buckets start at `min_wall_time_utc`. Only the segments whose `segment_times` overlap the window are read.
+- `describe_schema` MCP tool: the views and columns of a run (or a camera's newest run), a one-line meaning for each column, and the rules for reading them, such as identifying a track by `(run_id, track_id)`.
+- The MCP `tracks`, `events`, `track_cards`, `id_aliases` and `tracks_canonical` views carry `run_id` and `camera_id`. `tracks` always has the 23 columns of the current schema; runs from older versions read `null` in columns they lack.
 
 ### Changed
 
+- MCP query results show times in UTC, and a window bound without an offset (`2026-12-05T14:00:00`) is read as UTC. Before, both followed the machine's time zone.
+- `list_runs` reads a run's `camera_id` from `status.json` when it has no `manifest.json`, so RTSP/HTTP runs without `--roll-seconds` show their camera.
 - `tracks.parquet`, `tracks.jsonl`, `tracks.csv` and rolling segments share one schema: the 20 columns of 0.9.0 followed by `wall_time_utc`, `generation` and `observed` (23 in all). Rolling segments had `wall_time_utc` and `generation` before. Scripts that read CSV columns by position must expect three more columns at the end; readers that use column names are unaffected. `wall_time_utc` is null for recorded files, and `generation` is 0 there. `STREAM_PARQUET_SCHEMA` is now the same object as `PARQUET_SCHEMA`.
 
 ### Fixed

@@ -64,9 +64,10 @@ Keep the inner quotes: shells such as zsh otherwise read `[mcp]` as a file patte
 | :--- | :--- |
 | `list_runs` | Which runs exist, whether each is live or finished, its camera, its privacy mode, and headline counts |
 | `live_status` | Each camera right now: online, offline, unknown (no update for 5 s, so crashed or hung) or ended; people in view; line totals since its run started; and how its previous run ended |
-| `query_line_counts` | In and out crossings per counting line, optionally per time bucket or within a UTC window such as 14:00 to 14:10 |
+| `query_line_counts` | In and out crossings per counting line, optionally per time bucket or within a UTC window such as 14:00 to 14:10, for one run or for a camera across its restarts |
 | `query_dwell` | Time spent and unique visitors per zone, for runs with floorplan zones (`--homography` or `trackflow multi`) |
-| `query_sql` | Read-only DuckDB SQL over the run's `tracks`, `events` and `track_cards` views (plus `world_tracks` and `camera_tracks` for multi-camera runs). 200 rows by default, 2,000 at most, 5 s timeout |
+| `query_sql` | Read-only DuckDB SQL over the run's `tracks`, `events` and `track_cards` views (plus `world_tracks` and `camera_tracks` for multi-camera runs), or over a camera's runs in a UTC window. 200 rows by default, 2,000 at most, 5 s timeout |
+| `describe_schema` | The views and columns of a run, what each column means, and the rules for reading them; agents call it before writing SQL |
 | `search_tracks` | Natural-language search over the run's tracks, such as "person in a red jacket". Needs a run recorded with `--query` or `--vlm` |
 | `export_clip` | Writes an MP4 of one track or a time window under `<runs>/_mcp_clips` and returns its path |
 
@@ -85,6 +86,16 @@ Finished runs are complete. A running camera answers in two ways:
 - **Exact windows:** `query_line_counts` and the other tools read closed segments, so they trail the camera by up to `--roll-seconds`. Everything before `closed_through_utc` is final, so a window that ends at or before it returns the same counts every time. For agent setups, `--roll-seconds 30` keeps that lag short.
 
 A restarted camera writes a new run folder with the same `--camera-id`; `live_status` shows the newest one.
+
+## Questions across restarts
+
+Each restart writes a new run folder, and track IDs start again at 1. To ask about a time window whatever happened to the process, pass `camera_id` and `min_wall_time_utc` instead of `run_id` to `query_line_counts`, `query_dwell`, or `query_sql`. `max_wall_time_utc` defaults to now, and the window is `[min, max)`.
+
+- The views hold the rows of every `--roll-seconds` run of that camera, cut to the window and to each run's `closed_through_utc`, with `run_id` and `camera_id` columns. A track is `(run_id, track_id)`: the same ID in two runs is two people.
+- `coverage` lists the parts of the window that some run recorded. Outside it the camera was not recording, so counts there are unknown, not zero.
+- Runs recorded without `--roll-seconds`, or by Trackflow 0.9.0 and earlier (no camera id), are reachable by `run_id` only.
+
+Rows that post-processing filled in between detections have `observed = false`. Count observed rows for "how many people were visible at 14:03", and all rows for "who was present".
 
 ## Privacy
 
