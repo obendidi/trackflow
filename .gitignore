@@ -29,6 +29,9 @@ outputs/
 *.mkv
 *.parquet
 *.jsonl
+# Recorded run folders used as test fixtures
+!tests/fixtures/**/*.parquet
+!tests/fixtures/**/*.jsonl
 
 # OS / Editors
 .DS_Store

@@ -1,0 +1,42 @@
+{
+  "schema": "trackflow.manifest.v1",
+  "mode": "single",
+  "live": false,
+  "source": "walker.mp4",
+  "anonymize_mode": "none",
+  "start_wall_time_utc": "2026-12-05T12:18:26.673083Z",
+  "updated_wall_time_utc": "2026-12-05T12:18:26.681789Z",
+  "total_rows_written": 37,
+  "segments_rotated": 1,
+  "segments": {
+    "tracks": [
+      "segments/tracks_000001.parquet"
+    ],
+    "events": [
+      "segments/events_000001.jsonl"
+    ],
+    "id_aliases": [],
+    "cards": []
+  },
+  "model": "Walker",
+  "tracker": "bytetrack",
+  "frame_stride": 1,
+  "postprocess_mode": "off",
+  "health": {
+    "reconnect_count": 0,
+    "dropped_frames": 0,
+    "delivered_frames": 40,
+    "generation": 1,
+    "connected": false,
+    "last_frame_age_s": 0.0,
+    "last_disconnect_reason": "eof_or_drop",
+    "recent_recoveries_s": []
+  },
+  "line_counts": {
+    "door": {
+      "in": 2,
+      "out": 2
+    }
+  },
+  "zone_dwell_totals_s": {}
+}

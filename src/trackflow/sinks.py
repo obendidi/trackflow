@@ -52,6 +52,35 @@ PARQUET_SCHEMA = pa.schema(
 )
 
 
+# One line per ``PARQUET_SCHEMA`` column, served to agents by the MCP ``describe_schema`` tool.
+TRACK_COLUMN_DOCS: dict[str, str] = {
+    "frame_idx": "0-based source frame index",
+    "timestamp_s": "Seconds from the start of the video or stream",
+    "track_id": "Track ID, unique only within its run: identify a track by (run_id, track_id)",
+    "class_id": "Detector class ID",
+    "class_name": "Class label, such as person",
+    "confidence": "Detection score, 0 to 1",
+    "x1": "Left edge of the box, in image pixels",
+    "y1": "Top edge of the box, in image pixels",
+    "x2": "Right edge of the box, in image pixels",
+    "y2": "Bottom edge of the box, in image pixels",
+    "width": "Box width in pixels",
+    "height": "Box height in pixels",
+    "age": "Frames since the track started",
+    "hits": "Detections matched to the track so far",
+    "recovered": "True on the frame a track came back after missed detections",
+    "query_score": "Similarity to the run's --query text; null without --query",
+    "query_match": "Whether query_score passed the --query threshold",
+    "world_x": "Floorplan x in meters; null without --homography",
+    "world_y": "Floorplan y in meters; null without --homography",
+    "zone": "Floorplan zone the track is in; null outside zones or without --homography",
+    "wall_time_utc": "When the frame was read (UTC); null for recorded files",
+    "generation": "Stream connection: 1 on the first, +1 after each reconnect; 0 for files",
+    "observed": "False when post-processing filled the box in between detections; null for "
+    "runs older than this column",
+}
+
+
 def _text_row(record: dict[str, Any]) -> dict[str, Any]:
     """The record with ``wall_time_utc`` as ISO 8601 text, for JSONL and CSV."""
     wall = record.get("wall_time_utc")
