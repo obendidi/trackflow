@@ -16,8 +16,8 @@ from trackflow import CountingLine, Detection, TrackflowPipeline
 from trackflow.streaming import RollingObservationWriter, _utc_iso
 
 
-def _frame(i: int) -> np.ndarray:
-    frame = np.zeros((100, 100, 3), np.uint8)
+def _frame(i: int, width: int = 100) -> np.ndarray:
+    frame = np.zeros((100, width, 3), np.uint8)
     frame[0, 0, 0], frame[0, 0, 1] = i % 256, i // 256
     return frame
 
@@ -43,8 +43,10 @@ class _Nobody:
 class _Capture:
     """Fake capture: ``n`` frames ``delay_s`` apart, then an optional stall, then end of stream."""
 
-    def __init__(self, n: int, delay_s: float = 0.0, stall_s: float = 0.0) -> None:
-        self.n, self.delay_s, self.stall_s = n, delay_s, stall_s
+    def __init__(
+        self, n: int, delay_s: float = 0.0, stall_s: float = 0.0, width: int = 100
+    ) -> None:
+        self.n, self.delay_s, self.stall_s, self.width = n, delay_s, stall_s, width
 
     def __call__(self, source: Any, open_ms: int, read_ms: int) -> _Capture:
         self.i = 0
@@ -60,7 +62,7 @@ class _Capture:
             return False, None
         time.sleep(self.delay_s)
         self.i += 1
-        return True, _frame(self.i - 1)
+        return True, _frame(self.i - 1, self.width)
 
     def close(self) -> None:
         pass
@@ -193,6 +195,32 @@ def test_windows_below_the_watermark_never_change(
     assert len({t for t, _ in windows}) >= 3
     for closed_through, seen_then in snapshots:
         assert [e for e in events if e["wall_time_utc"] < closed_through] == seen_then
+
+
+class _Crowd:
+    """Forty people side by side, each walking like ``_Walker``: 40 crossings every 30 frames."""
+
+    def detect(self, frame_bgr: np.ndarray) -> list[Detection]:
+        (person,) = _Walker().detect(frame_bgr)
+        y1, y2 = person.bbox[1], person.bbox[3]
+        return [Detection((25.0 * k, y1, 25.0 * k + 10.0, y2), 0.9, 0, "person") for k in range(40)]
+
+
+def test_stream_without_rolling_keeps_every_event(tmp_path: Path) -> None:
+    run = tmp_path / "run"
+    TrackflowPipeline(
+        detector=_Crowd(), lines=[CountingLine("door", (0.0, 50.0), (1000.0, 50.0))]
+    ).run(
+        "replay.mp4",  # a stream run without --roll-seconds, timed by frame index
+        output_dir=run,
+        save_video=False,
+        reconnect=False,
+        capture_factory=_Capture(420, width=1000),
+    )
+    assert not (run / "manifest.json").exists()
+    crossings = [e for e in _read_json(run / "events.json") if e["type"] == "line_crossed"]
+    totals = _read_json(run / "summary.json")["line_counts"]["door"]
+    assert len(crossings) == totals["in"] + totals["out"] > 500
 
 
 def test_camera_id_needs_a_supervised_run(tmp_path: Path) -> None:

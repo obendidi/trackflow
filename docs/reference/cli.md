@@ -121,7 +121,7 @@ Each `trackflow run` creates a clean folder (`runs/run-1`, `runs/run-2`, …):
 | `report.html` | `html` in `--export` | Self-contained HTML summary report |
 | `annotated.mp4` | `--save-video` (default) | Annotated video with boxes, track IDs, trails, lines, and optional anonymization |
 | `summary.json` | Always | Run metadata, active provider, FPS, latency, track counts, `line_counts`, output paths |
-| `events.json` | Always | Structured events (`track_recovered`, `line_crossed`, etc.) |
+| `events.json` | Always | Structured events (`track_recovered`, `line_crossed`, etc.). A `--roll-seconds` run keeps the last 500 here and every event in `segments/events_*.jsonl`. |
 | `track_cards.json` | Always | Per-track summaries, thumbnails (omitted when anonymized), and VLM embeddings (when `--vlm` or `--query` is set) |
 
 ## Observation schema (`tracks.parquet`, `tracks.jsonl`, `tracks.csv`)

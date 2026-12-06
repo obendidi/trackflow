@@ -1272,7 +1272,8 @@ class TrackflowPipeline:
 
             trails: dict[int, list[tuple[int, int]]] = {}
             trail_last_ts: dict[int, float] = {}
-            recent_events: deque[dict[str, Any]] = deque(maxlen=500)
+            # events.json keeps every event unless rolling segments already hold them all.
+            recent_events: deque[dict[str, Any]] = deque(maxlen=500 if rolling is not None else None)
             recent_counts: deque[int] = deque(maxlen=720)
 
             total_dets = 0
