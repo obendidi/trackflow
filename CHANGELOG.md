@@ -11,6 +11,16 @@ Notable changes in each release. The format follows [Keep a Changelog](https://k
 - `live_status` MCP tool: per camera, whether it is online, offline, unknown (no status update for 5 s, so the process crashed or hung) or ended; people in view; line totals since its run started; `closed_through_utc`; and how its previous run ended. Two running runs with one camera id are reported as a conflict.
 - `query_line_counts` takes `min_wall_time_utc` (inclusive) and `max_wall_time_utc` (exclusive) to count crossings in a UTC window, and returns the run's `closed_through_utc`. `list_runs` returns each run's `camera_id`.
 - `--camera-id` for `trackflow run` (`run(camera_id=...)`) names the camera in `manifest.json` and `status.json`, so the run folders written by each restart can be grouped. It defaults to the output folder name.
+- An `observed` column on every track row: `false` when post-processing (`--postprocess` or `--postprocess-mode stream`) filled the box in between detections, `true` when it comes from a detection in that frame. This separates "visible at that moment" from "present".
+- `manifest.json` lists the earliest and latest `wall_time_utc` of each retained segment file under `segment_times`, so a reader can skip segments outside a time window.
+
+### Changed
+
+- `tracks.parquet`, `tracks.jsonl`, `tracks.csv` and rolling segments share one schema: the 20 columns of 0.9.0 followed by `wall_time_utc`, `generation` and `observed` (23 in all). Rolling segments had `wall_time_utc` and `generation` before. Scripts that read CSV columns by position must expect three more columns at the end; readers that use column names are unaffected. `wall_time_utc` is null for recorded files, and `generation` is 0 there. `STREAM_PARQUET_SCHEMA` is now the same object as `PARQUET_SCHEMA`.
+
+### Fixed
+
+- RTSP/HTTP runs without `--roll-seconds` dropped `wall_time_utc` and `generation` from `tracks.*`, so their rows could not be matched to clock time. They now keep both.
 
 ## [0.9.0] - 2026-12-04
 

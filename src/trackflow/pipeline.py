@@ -1387,10 +1387,7 @@ class TrackflowPipeline:
                                     ),
                                 )
                         elif sink is not None:
-                            sink_rec = {
-                                k: v for k, v in r.items() if k not in ("wall_time_utc", "generation")
-                            }
-                            sink.append(sink_rec)
+                            sink.append(r)
                     recent_counts.append(len(f_rows))
 
             pending_epoch_reset = False
@@ -1638,10 +1635,13 @@ class TrackflowPipeline:
                         for tr in tracks:
                             if tr.recovered:
                                 recovered_count += 1
-                            rec = tr.to_record(sf.frame_idx, sf.timestamp_s)
+                            rec = tr.to_record(
+                                sf.frame_idx,
+                                sf.timestamp_s,
+                                wall_time_utc=sf.wall_time_utc,
+                                generation=sf.generation,
+                            )
                             if rolling is not None:
-                                rec["wall_time_utc"] = sf.wall_time_utc
-                                rec["generation"] = int(sf.generation)
                                 rolled = rolling.append_track(rec)
                                 if rolled:
                                     if save_video:
