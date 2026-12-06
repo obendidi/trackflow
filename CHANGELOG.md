@@ -4,6 +4,8 @@ Notable changes in each release. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-06
+
 ### Added
 
 - Stream and `--roll-seconds` runs keep `status.json` in the run folder current about once a second: whether the camera is online, people in view by class, line totals since the run started, and recent FPS. It also updates while the camera sends no frames, so a stalled camera shows offline within about 2 s. When the run ends, it records why: `stopped`, `source_ended`, `limit`, or `error`.
@@ -260,7 +262,8 @@ First release of Trackflow, a rewrite of the 2017 Tracking-with-darkflow project
 
 - `trackflow run` crashes with an `AttributeError` from the progress bar. Use 0.1.1 or later.
 
-[Unreleased]: https://github.com/obendidi/trackflow/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/obendidi/trackflow/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/obendidi/trackflow/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/obendidi/trackflow/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/obendidi/trackflow/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/obendidi/trackflow/compare/v0.6.1...v0.7.0
