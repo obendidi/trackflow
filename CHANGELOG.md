@@ -26,6 +26,7 @@ Notable changes in each release. The format follows [Keep a Changelog](https://k
 ### Fixed
 
 - RTSP/HTTP runs without `--roll-seconds` dropped `wall_time_utc` and `generation` from `tracks.*`, so their rows could not be matched to clock time. They now keep both.
+- `trackflow run` without `--roll-seconds` writes every event to `events.json` on RTSP/HTTP streams and with `--postprocess-mode stream`. It used to keep only the last 500, so `line_crossed` events and clock-time `query_line_counts` windows on a long run came out too low; the totals in `summary.json` were right. `--roll-seconds` runs still keep the last 500 in `events.json` and every event in their segments.
 
 ## [0.9.0] - 2026-12-04
 
