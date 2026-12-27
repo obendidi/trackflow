@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import cv2
+import numpy as np
 import pyarrow as pa
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
@@ -453,6 +454,9 @@ class TrackflowQueryService:
                         summary.get("zone_dwell_totals_s")
                         or (manifest or {}).get("zone_dwell_totals_s")
                         or {}
+                    ),
+                    "source_ended_early": (
+                        summary.get("source_ended_early") or summary.get("sources_ended_early")
                     ),
                 }
             )
@@ -1200,8 +1204,31 @@ class TrackflowQueryService:
         if start_s is None or end_s is None or end_s <= start_s:
             raise ValueError("Provide valid start_s < end_s or an existing track_id.")
 
-        start_frame = max(0, int(round(start_s * src_fps)))
-        end_frame = max(start_frame + 1, int(round(end_s * src_fps)))
+        # Frame times are not evenly spaced in every video, so map seconds to frames through the
+        # recorded rows and use the nominal rate only outside them.
+        def _load_times(con: Any, views: list[str]) -> list[tuple[int, float]]:
+            if "tracks" not in views:
+                return []
+            return con.execute(
+                "SELECT frame_idx, MIN(timestamp_s) FROM tracks GROUP BY frame_idx ORDER BY frame_idx"
+            ).fetchall()
+
+        rows = self._with_sandboxed_connection(self._scope(run_id, None, None, None), _load_times)
+        known_f = np.array([r[0] for r in rows] or [0], dtype=np.float64)
+        known_t = np.array([r[1] for r in rows] or [0.0], dtype=np.float64)
+
+        def _frame_at(seconds: float) -> int:
+            if seconds <= known_t[0]:
+                frame = known_f[0] - (known_t[0] - seconds) * src_fps
+            elif seconds >= known_t[-1]:
+                frame = known_f[-1] + (seconds - known_t[-1]) * src_fps
+            else:
+                frame = np.interp(seconds, known_t, known_f)
+            return max(0, int(round(float(frame))))
+
+        start_frame = _frame_at(start_s)
+        end_frame = max(start_frame + 1, _frame_at(end_s))
+        uneven_frames = bool(np.abs(known_t - known_f / src_fps).max() > 2.0 / src_fps)
 
         # Fail-closed privacy: on-demand masking (raw footage OR upgrading a weaker mode like
         # face-blur to full-body blur/pixelate/skeleton) REQUIRES a working person detector so
@@ -1277,7 +1304,14 @@ class TrackflowQueryService:
         warmup_frames = 5 if (needs_mask and active_detector is not None) else 0
         read_start_pos = max(0, (start_frame - warmup_frames) // max(1, stride))
         end_pos = max(read_start_pos + 1, end_frame // max(1, stride))
-        cap.set(cv2.CAP_PROP_POS_FRAMES, float(read_start_pos))
+        if uneven_frames and target.name != "annotated.mp4":
+            # OpenCV seeks by frame / rate, which lands on the wrong frame in a variable-rate
+            # file and would put the stored privacy boxes on the wrong picture.
+            for _ in range(read_start_pos):
+                if not cap.grab():
+                    break
+        else:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, float(read_start_pos))
 
         tracker_for_blur = (
             create_tracker("bytetrack") if (needs_mask and active_detector is not None) else None

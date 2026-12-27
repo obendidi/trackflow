@@ -47,12 +47,15 @@ from trackflow.streaming import (
     STREAM_PARQUET_SCHEMA,
     CaptureFactory,
     LiveStatusWriter,
+    MediaClock,
     OpenCvCaptureHandle,
     RollingObservationWriter,
     StreamHealth,
     StreamSupervisor,
     _utc_iso,
     redact_source,
+    source_ended_early,
+    source_frame_rate,
 )
 from trackflow.tracker import Tracker, compute_iou_matrix, create_tracker, iou_buffer_for_interval
 from trackflow.types import Detection, FrameResult, RunSummary, Track
@@ -291,8 +294,13 @@ def _iter_frames(
     *,
     max_frames: int | None = None,
     fps: float | None = None,
+    clock: MediaClock | None = None,
 ) -> tuple[Generator[tuple[int, float, np.ndarray], None, None], float, int, int, int]:
-    """Open files, image sequences, OpenCV network streams or cameras."""
+    """Open files, image sequences, OpenCV network streams or cameras.
+
+    Video-file frames are stamped with their own timestamps unless ``fps`` overrides them. A
+    caller-supplied ``clock`` follows those timestamps in both cases.
+    """
     if fps is not None and (not np.isfinite(fps) or fps <= 0):
         raise ValueError("fps must be positive and finite.")
     is_camera = _is_camera_source(source)
@@ -345,27 +353,34 @@ def _iter_frames(
         cap.release()
         raise RuntimeError(f"Could not read video source: {_source_label(source)}")
     h, w = first.shape[:2]
-    rate = fps or cap.get(cv2.CAP_PROP_FPS)
-    if not np.isfinite(rate) or rate <= 0:
-        rate = 30.0
+    reported_fps = cap.get(cv2.CAP_PROP_FPS)
+    rate = fps or source_frame_rate(capture_source, reported_fps)
+    is_file = not is_camera and not _is_stream_url(source)
+    clock = clock or MediaClock()
+    first_pos_ms = cap.get(cv2.CAP_PROP_POS_MSEC)
     reported = cap.get(cv2.CAP_PROP_FRAME_COUNT)
     total = int(reported) if np.isfinite(reported) and reported > 0 else 0
+    if total and fps is None and np.isfinite(reported_fps) and reported_fps > 0:
+        # OpenCV estimates the count from the rate for WebM, so correct both together.
+        total = max(1, round(total * rate / reported_fps))
     if max_frames is not None:
         total = min(total, max_frames) if total else max_frames
 
     def capture_iter() -> Generator[tuple[int, float, np.ndarray], None, None]:
         try:
-            idx, frame = 0, first
+            idx, frame, pos_ms = 0, first, first_pos_ms
             while True:
                 if frame.shape[:2] != (h, w):
                     raise ValueError("Video dimensions changed during tracking.")
-                yield idx, idx / rate, frame
+                media_s = clock.tick(pos_ms, 1.0 / rate) if is_file else None
+                yield idx, idx / rate if fps or media_s is None else media_s, frame
                 idx += 1
                 if max_frames is not None and idx >= max_frames:
                     break
                 ok, frame = cap.read()
                 if not ok:
                     break
+                pos_ms = cap.get(cv2.CAP_PROP_POS_MSEC)
         finally:
             cap.release()
 
@@ -876,6 +891,8 @@ class TrackflowPipeline:
         pp_embs: list[np.ndarray | None],
         pp_cmc_by_frame: dict[int, np.ndarray],
         pp_frame_indices: list[int],
+        frame_times: dict[int, float],
+        frame_dts: dict[int, float],
         raw_events: list[dict[str, Any]],
         *,
         tracker: Tracker,
@@ -883,7 +900,6 @@ class TrackflowPipeline:
         floorplan: FloorplanHomography | None,
         counter: LineCounter | None,
         src_fps: float,
-        frame_dt_s: float,
         stride: int,
         width: int,
         height: int,
@@ -927,6 +943,7 @@ class TrackflowPipeline:
             allow_long_reid_merge=self.reid_merge,
             min_exit_gap_frames=min_exit_gap,
             suppress_static_background=self.static_crowd_gate,
+            frame_times=frame_times,
         )
         final_records = pp_res.records
 
@@ -941,7 +958,9 @@ class TrackflowPipeline:
             for f_i in pp_frame_indices:
                 for rec in by_frame.get(f_i, ()):
                     foot = (0.5 * (rec["x1"] + rec["x2"]), rec["y2"])
-                    wxy, zone = floorplan.observe(int(rec["track_id"]), foot, dt_s=frame_dt_s)
+                    wxy, zone = floorplan.observe(
+                        int(rec["track_id"]), foot, dt_s=frame_dts[f_i]
+                    )
                     rec["world_x"] = round(float(wxy[0]), 3)
                     rec["world_y"] = round(float(wxy[1]), 3)
                     rec["zone"] = zone
@@ -950,9 +969,9 @@ class TrackflowPipeline:
             raw_events, final_records, pp_res.source_row_indices, raw_tids, raw_frames
         )
         for ev in pp_res.reid_merge_events:
-            final_events.append(
-                {**ev, "timestamp_s": round(int(ev["frame_idx"]) / max(src_fps, 1e-6), 3)}
-            )
+            ev_frame = int(ev["frame_idx"])
+            ev_ts = frame_times.get(ev_frame, ev_frame / max(src_fps, 1e-6))
+            final_events.append({**ev, "timestamp_s": round(ev_ts, 3)})
 
         line_counts_by_frame: dict[int, dict[str, dict[str, int]]] = {}
         if counter is not None:
@@ -998,13 +1017,13 @@ class TrackflowPipeline:
             final_records,
             pp_res.source_row_indices,
             raw_tids,
-            frame_dt_s=frame_dt_s,
+            frame_dts=frame_dts,
             reid_merges=pp_res.reid_merges,
         )
         final_events.append(
             {
                 "frame_idx": pp_frame_indices[-1],
-                "timestamp_s": round(pp_frame_indices[-1] / src_fps, 3),
+                "timestamp_s": round(frame_times[pp_frame_indices[-1]], 3),
                 "type": "offline_postprocess",
                 "unique_tracks_before": pp_res.unique_tracks_before,
                 "unique_tracks_after": pp_res.unique_tracks_after,
@@ -1393,6 +1412,7 @@ class TrackflowPipeline:
 
             pending_epoch_reset = False
             last_processed_gen: int | None = None
+            last_processed_ts: float | None = None
             delivered_pp_frame = 0
 
             status = LiveStatusWriter(
@@ -1550,11 +1570,19 @@ class TrackflowPipeline:
                             _close_video()
                         eff_dt = nominal_dt
                     else:
-                        eff_dt = (
-                            nominal_dt
-                            if not supervisor.is_live
-                            else min(max(sf.dt_s, 1e-6), max_gap_s)
+                        # ``dt_s`` spans one source frame, so ``--skip`` on a file needs the time
+                        # since the last processed one.
+                        frame_dt = (
+                            sf.dt_s
+                            if supervisor.is_live
+                            else nominal_dt
+                            if last_processed_ts is None
+                            else sf.timestamp_s - last_processed_ts
                         )
+                        # Time-lapse frames can be further apart than ``max_gap_s``.
+                        cap_s = max_gap_s if supervisor.is_live else max(max_gap_s, nominal_dt)
+                        eff_dt = min(max(frame_dt, 1e-6), cap_s)
+                    last_processed_ts = sf.timestamp_s
 
                     fr, dets, raw_track_ids = self._process_frame(
                         frame_bgr,
@@ -1861,6 +1889,13 @@ class TrackflowPipeline:
                     if mask_resolver is not None
                     else None
                 ),
+                source_ended_early=(
+                    source_ended_early(source, supervisor.media_clock.last_s + 1.0 / src_fps)
+                    if supervisor.end_reason == "source_ended"
+                    and capture_factory is None
+                    and supervisor.media_clock.last_s is not None
+                    else None
+                ),
                 start_wall_time_utc=start_wall_utc,
                 stream_health=health_dict,
                 video_segments=list(video_segments) if video_segments else None,
@@ -1959,8 +1994,9 @@ class TrackflowPipeline:
         stride = skip + 1
         with contextlib.ExitStack() as stack:
             out_dir = stack.enter_context(_run_directory(output_dir))
+            clock = MediaClock()
             frame_iter, src_fps, width, height, total_frames = _iter_frames(
-                source, max_frames=max_frames, fps=fps
+                source, max_frames=max_frames, fps=fps, clock=clock
             )
 
             capture_stack = stack.enter_context(contextlib.ExitStack())
@@ -2014,6 +2050,8 @@ class TrackflowPipeline:
             pp_seen_counts: dict[int, int] = {}
             pp_cmc_by_frame: dict[int, np.ndarray] = {}
             pp_frame_indices: list[int] = []
+            pp_frame_times: dict[int, float] = {}
+            pp_frame_dts: dict[int, float] = {}
             pp_privacy_masks: dict[int, tuple[list[Detection], list[Track]]] = {}
             trails: dict[int, list[tuple[int, int]]] = defaultdict(list)
             all_events: list[dict[str, Any]] = []
@@ -2064,6 +2102,8 @@ class TrackflowPipeline:
 
             interrupted_pass1 = False
             aborted = False
+            source_exhausted = False
+            prev_ts: float | None = None
             with _stop_on_interrupt() as stop:
                 try:
                     for frame_idx, timestamp_s, frame_bgr in frames:
@@ -2072,12 +2112,18 @@ class TrackflowPipeline:
                         seen_frames += 1
                         if skip > 0 and (frame_idx % (skip + 1) != 0):
                             continue
+                        dt_s = (
+                            frame_dt_s
+                            if prev_ts is None
+                            else min(max(timestamp_s - prev_ts, 1e-6), max(max_gap_s, frame_dt_s))
+                        )
+                        prev_ts = timestamp_s
 
                         fr, dets, raw_track_ids = self._process_frame(
                             frame_bgr,
                             frame_idx,
                             timestamp_s,
-                            frame_dt_s,
+                            dt_s,
                             tracker,
                             card_index,
                             floorplan if not self.postprocess else None,
@@ -2097,6 +2143,8 @@ class TrackflowPipeline:
 
                         if self.postprocess:
                             pp_frame_indices.append(frame_idx)
+                            pp_frame_times[frame_idx] = timestamp_s
+                            pp_frame_dts[frame_idx] = dt_s
                             warp = getattr(tracker, "last_cmc_warp", None)
                             if warp is not None:
                                 pp_cmc_by_frame[frame_idx] = np.asarray(warp, dtype=np.float32)
@@ -2226,6 +2274,8 @@ class TrackflowPipeline:
 
                         if progress_callback is not None:
                             progress_callback(processed, (total_frames + skip) // stride, live_fps)
+                    else:
+                        source_exhausted = max_frames is None or seen_frames < max_frames
                 except BaseException:
                     aborted = True
                     raise
@@ -2263,13 +2313,14 @@ class TrackflowPipeline:
                     pp_embs,
                     pp_cmc_by_frame,
                     pp_frame_indices,
+                    pp_frame_times,
+                    pp_frame_dts,
                     all_events,
                     tracker=tracker,
                     card_index=card_index,
                     floorplan=floorplan,
                     counter=counter,
                     src_fps=src_fps,
-                    frame_dt_s=frame_dt_s,
                     stride=stride,
                     width=width,
                     height=height,
@@ -2376,6 +2427,11 @@ class TrackflowPipeline:
                         **mask_resolver.stats.to_dict(),
                     }
                     if mask_resolver is not None
+                    else None
+                ),
+                source_ended_early=(
+                    source_ended_early(source, clock.last_s + 1.0 / src_fps)
+                    if source_exhausted and clock.last_s is not None
                     else None
                 ),
             )

@@ -362,6 +362,15 @@ def write_run_report(
         for name, c in summary.line_counts.items()
     )
 
+    gap = summary.source_ended_early
+    early_end_html = (
+        f'<div class="sub"><strong>Warning:</strong> the video stopped at {gap["read_s"]:.1f} s, but '
+        f"the file lists {gap['expected_s']:.1f} s. It may be cut off or damaged; this report covers "
+        "only the part read.</div>"
+        if gap is not None
+        else ""
+    )
+
     card_html: list[str] = []
     for c in cards[:60]:
         q_badge = (
@@ -448,6 +457,7 @@ def write_run_report(
     {f" · Query: <code>{html.escape(summary.query)}</code>" if summary.query else ""}
     {f" · Privacy: <code>{html.escape(summary.anonymize_mode)}</code>" if summary.anonymize_mode != "none" else ""}
   </div>
+  {early_end_html}
 
   <div class="kpis">
     <div class="kpi"><div class="label">Unique Tracks</div><div class="val">{summary.unique_tracks}</div></div>

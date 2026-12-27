@@ -24,6 +24,7 @@ src/trackflow/_native*.dylib
 runs/
 outputs/
 *.mp4
+!tests/fixtures/videos/*.mp4
 *.avi
 *.mov
 *.mkv

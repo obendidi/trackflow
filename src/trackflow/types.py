@@ -219,6 +219,8 @@ class RunSummary:
     start_wall_time_utc: str | None = None
     stream_health: dict[str, Any] | None = None
     video_segments: list[dict[str, Any]] | None = None
+    # ``{"read_s", "expected_s"}`` when decoding stopped before the file's listed duration.
+    source_ended_early: dict[str, float] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -260,4 +262,6 @@ class RunSummary:
             out["stream_health"] = self.stream_health
         if self.video_segments is not None:
             out["video_segments"] = self.video_segments
+        if self.source_ended_early is not None:
+            out["source_ended_early"] = self.source_ended_early
         return out

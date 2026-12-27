@@ -50,10 +50,12 @@ from trackflow.reid import (
 )
 from trackflow.streaming import (
     CaptureFactory,
+    MediaClock,
     RollingObservationWriter,
     StreamSupervisor,
     _atomic_write_text,
     _utc_iso,
+    source_ended_early,
 )
 from trackflow.tracker import Tracker, create_tracker, iou_buffer_for_interval
 from trackflow.types import Track, TrackCard
@@ -833,6 +835,8 @@ class MultiCameraSummary:
     start_wall_time_utc: str | None = None
     stream_health: dict[str, dict[str, Any]] = field(default_factory=dict)
     avg_tick_dt_s: float | None = None
+    # Per camera file that stopped decoding before its listed duration: ``{"read_s", "expected_s"}``.
+    sources_ended_early: dict[str, dict[str, float]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -856,6 +860,8 @@ class MultiCameraSummary:
         }
         if self.avg_tick_dt_s is not None:
             out["avg_tick_dt_s"] = round(float(self.avg_tick_dt_s), 5)
+        if self.sources_ended_early:
+            out["sources_ended_early"] = self.sources_ended_early
         return out
 
 
@@ -1255,6 +1261,8 @@ class MultiCameraPipeline:
             # Open per-camera frame iterators (offline files or supervised live streams).
             supervisors: dict[str, StreamSupervisor] = {}
             iters: dict[str, Any] = {}
+            file_clocks: dict[str, tuple[MediaClock, float]] = {}
+            frames_read: dict[str, int] = defaultdict(int)
             trackers: dict[str, Tracker] = {}
             cam_offsets = {c.id: c.time_offset_s for c in self.cameras}
             live_cam_specs = [
@@ -1300,7 +1308,11 @@ class MultiCameraPipeline:
                     supervisors[cam.id] = sup
                     trackers[cam.id] = self._new_local_tracker(1.0 / (fps or 30.0))
                 else:
-                    gen, rate, _, _, _ = _iter_frames(cam.source, max_frames=max_frames, fps=fps)
+                    clock = MediaClock()
+                    gen, rate, _, _, _ = _iter_frames(
+                        cam.source, max_frames=max_frames, fps=fps, clock=clock
+                    )
+                    file_clocks[cam.id] = (clock, 1.0 / rate)
                     stack.callback(gen.close)
                     iters[cam.id] = (gen, cam.time_offset_s)
                     trackers[cam.id] = self._new_local_tracker(1.0 / max(rate, 1e-3))
@@ -1339,6 +1351,7 @@ class MultiCameraPipeline:
                 except StopIteration:
                     eof_cams.add(cam_id)
                     return None
+                frames_read[cam_id] += 1
                 return (
                     int(f_idx),
                     float(ts_s) + offset_s,
@@ -1747,6 +1760,23 @@ class MultiCameraPipeline:
             _save_global_cards_snapshot()
             output_files["track_cards"] = str(out_dir / "track_cards.json")
 
+            ended_early: dict[str, dict[str, float]] = {}
+            for cam in self.cameras:
+                sup = supervisors.get(cam.id)
+                if sup is not None:
+                    if sup.end_reason != "source_ended" or cam.capture_factory is not None:
+                        continue
+                    clock, frame_s = sup.media_clock, 1.0 / (fps or 30.0)
+                elif cam.id in eof_cams and frames_read[cam.id] != max_frames:
+                    clock, frame_s = file_clocks[cam.id]
+                else:
+                    continue
+                if clock.last_s is None:
+                    continue
+                gap = source_ended_early(cam.source, clock.last_s + frame_s)
+                if gap is not None:
+                    ended_early[cam.id] = gap
+
             elapsed_s = max(time.perf_counter() - t_start, 1e-6)
             summary = MultiCameraSummary(
                 cameras=[c.id for c in self.cameras],
@@ -1765,6 +1795,7 @@ class MultiCameraPipeline:
                 output_files=output_files,
                 start_wall_time_utc=start_wall_utc,
                 stream_health=health_map,
+                sources_ended_early=ended_early,
                 avg_tick_dt_s=(total_tick_dt_s / max(1, ticks)) if ticks > 0 else None,
             )
             summary_path = out_dir / "summary.json"

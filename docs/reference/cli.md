@@ -38,7 +38,7 @@ trackflow run crowd.mp4 \
 | `--line` | `None` | Directional counting line `[name=]x1,y1,x2,y2` in pixels (repeatable) |
 | `--skip` | `0` | Skip `N` frames between detections |
 | `--max-frames` | `None` | Stop after `N` source frames |
-| `--fps` | Source FPS *(25 for image folders)* | Override source frame rate |
+| `--fps` | Source FPS *(25 for image folders)* | Override the source frame rate and space frames evenly, instead of using the video's own timestamps |
 | `-o, --output` | `runs/run-N` | Empty output directory (refuses non-empty directories to prevent mixing runs) |
 | `--save-video / --no-video` | `--save-video`, or `--no-video` with `--roll-seconds` | Write `annotated.mp4` |
 | `--export` | `parquet,jsonl,html` | Comma-separated formats: `parquet`, `jsonl`, `csv`, `mot`, `html`. With `--roll-seconds`, tracks go to Parquet segments instead of `tracks.*` files |
@@ -208,7 +208,7 @@ Each `trackflow run` creates a clean folder (`runs/run-1`, `runs/run-2`, …):
 | `tracks.txt` | `mot` in `--export` | 1-indexed MOTChallenge format (`frame,id,x,y,w,h,conf,-1,-1,-1`) for TrackEval |
 | `report.html` | `html` in `--export` | Self-contained HTML summary report |
 | `annotated.mp4` | `--save-video` (default) | Annotated video with boxes, track IDs, trails, lines, and optional anonymization |
-| `summary.json` | Always | Run metadata, active provider, FPS, latency, track counts, `line_counts`, output paths |
+| `summary.json` | Always | Run metadata, active provider, FPS, latency, track counts, `line_counts`, output paths. `source_ended_early` (`read_s`, `expected_s`) appears when a video file stopped decoding more than 1 s before its listed duration, so it may be cut off or damaged |
 | `events.json` | Always | Structured events (`track_recovered`, `line_crossed`, etc.). A `--roll-seconds` run keeps the last 500 here and every event in `segments/events_*.jsonl`. |
 | `track_cards.json` | Always | Per-track summaries, thumbnails (omitted when anonymized), and VLM embeddings (when `--vlm` or `--query` is set) |
 | `crops/` | `--save-crops` (default for files and folders, never with `--anonymize`) | One raw person-crop thumbnail per track |
@@ -258,7 +258,7 @@ runs/run-3/
 | Column | Type | Description |
 | :--- | :--- | :--- |
 | `frame_idx` | `int64` | 0-based source frame index |
-| `timestamp_s` | `float64` | Seconds from video start |
+| `timestamp_s` | `float64` | Seconds from video start, from the video's own frame timestamps (frame number / rate with `--fps`, for image folders and camera indexes) |
 | `track_id` | `int64` | Persistent integer track identifier |
 | `class_id` | `int64` | Integer detector class ID |
 | `class_name` | `string` | Human-readable class label (e.g. `person`) |
