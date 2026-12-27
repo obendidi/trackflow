@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import time
 from collections import deque
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Literal
@@ -2285,11 +2286,13 @@ def postprocess_records(
     allow_long_reid_merge: bool = False,
     min_exit_gap_frames: int = 8,
     suppress_static_background: Literal["off", "auto", "on"] = "off",
+    frame_times: Mapping[int, float] | None = None,
 ) -> PostprocessResult:
     """Post-process a list of Trackflow observation records (matching ``PARQUET_SCHEMA``).
 
     Preserves multi-class isolation, ``frame_stride``, and exact source-row provenance while
     recomputing bounding box dimensions, track ages/hits, and timestamps for interpolated rows.
+    ``frame_times`` gives each frame's timestamp; without it, interpolated rows use ``fps``.
     """
     t0 = time.perf_counter()
     if suppress_static_background not in ("off", "auto", "on"):
@@ -2354,6 +2357,7 @@ def postprocess_records(
             tid_class[tid] = (int(orig["class_id"]), str(orig["class_name"]))
 
     fps_safe = max(float(fps), 1e-6)
+    times = frame_times or {}
     stride = max(1, int(frame_stride))
     first_frame_by_tid: dict[int, int] = {}
     hits_by_tid: dict[int, int] = {}
@@ -2388,7 +2392,7 @@ def postprocess_records(
                 hits_by_tid[tid] = 1
                 hits = 1
             cid, cname = tid_class.get(tid, default_cls)
-            ts = _round(f_idx / fps_safe, 4)
+            ts = _round(times.get(f_idx, f_idx / fps_safe), 4)
             recovered = False
             q_score = None
             q_match = True

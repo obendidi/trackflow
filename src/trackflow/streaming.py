@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import struct
 import threading
 import time
 from collections import deque
@@ -86,6 +87,118 @@ def _source_is_live(source: str | Path | int) -> bool:
     return False
 
 
+class MediaClock:
+    """Seconds from the start of a recording for each frame, from its decoded timestamps.
+
+    Frame number / frame rate is wrong for variable-rate files, and for browser recordings whose
+    container names no usable rate. It is only the fallback for frames without a usable timestamp.
+    """
+
+    def __init__(self) -> None:
+        self.last_s: float | None = None
+
+    def tick(self, pos_ms: float | None, nominal_dt_s: float) -> float:
+        media_s = (
+            float(pos_ms) / 1000.0
+            if pos_ms is not None and np.isfinite(pos_ms) and pos_ms >= 0.0
+            else None
+        )
+        if self.last_s is None:
+            self.last_s = 0.0 if media_s is None else media_s
+        elif media_s is not None and media_s > self.last_s:
+            self.last_s = media_s
+        else:
+            self.last_s += nominal_dt_s
+        return self.last_s
+
+
+# Rates above this are checked against the frames: containers without a usable rate make OpenCV
+# report their clock resolution instead (1000 fps for Chrome's MediaRecorder WebM).
+_MAX_TRUSTED_FPS = 120.0
+_FPS_PROBE_FRAMES = 900
+
+
+def source_frame_rate(source: str | Path | int, reported: float) -> float:
+    """``reported``, or the rate measured from a local file's frames when it is implausible."""
+    valid = bool(np.isfinite(reported) and reported > 0)
+    if valid and reported <= _MAX_TRUSTED_FPS:
+        return float(reported)
+    if not isinstance(source, int) and not _is_network_url(source) and Path(source).is_file():
+        times: list[float] = []
+        cap = cv2.VideoCapture(str(source))
+        try:
+            while len(times) < _FPS_PROBE_FRAMES and cap.grab():
+                times.append(float(cap.get(cv2.CAP_PROP_POS_MSEC)) / 1000.0)
+        finally:
+            cap.release()
+        span = max(times) - times[0] if times else 0.0
+        if np.isfinite(span) and span > 0:
+            measured = (len(times) - 1) / span
+            # Real high-speed footage: keep the exact rate the container gives.
+            return float(reported) if valid and abs(measured / reported - 1) < 0.1 else measured
+    return float(reported) if valid else 30.0
+
+
+def _mp4_duration_s(path: Path) -> float | None:
+    """Playing time from an MP4/MOV movie header, which leaves out frames hidden by a trim."""
+    with path.open("rb") as fh:
+        pos, first = 0, True
+        while True:
+            fh.seek(pos)
+            head = fh.read(16)
+            if len(head) < 8 or (first and head[4:8] != b"ftyp"):
+                return None
+            first = False
+            size, kind = struct.unpack(">I4s", head[:8])
+            header = 8
+            if size == 1 and len(head) == 16:
+                size, header = struct.unpack(">Q", head[8:])[0], 16
+            if kind == b"mvhd":
+                fh.seek(pos + header)
+                body = fh.read(32)
+                if len(body) < 32:
+                    return None
+                layout, offset = (">IQ", 20) if body[0] else (">II", 12)
+                scale, ticks = struct.unpack_from(layout, body, offset)
+                return ticks / scale if scale and ticks else None
+            if kind == b"moov":
+                pos += header
+            elif size < header:
+                return None
+            else:
+                pos += size
+
+
+# The container's duration and the last frame differ by up to a few frames in intact files.
+_EARLY_END_TOLERANCE_S = 1.0
+
+
+def source_ended_early(source: str | Path | int, read_s: float) -> dict[str, float] | None:
+    """Compare what was read from a video file with the duration its container lists.
+
+    OpenCV reports a damaged or cut-off file as a normal end of file. Returns ``None`` when the
+    whole file was read, or when the container lists no duration (browser recordings). Frame counts
+    are not compared, because for many containers OpenCV only estimates them.
+    """
+    if isinstance(source, int) or _is_network_url(source) or not Path(source).is_file():
+        return None
+    cap = cv2.VideoCapture(str(source))
+    try:
+        fps = float(cap.get(cv2.CAP_PROP_FPS))
+        frames = float(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    finally:
+        cap.release()
+    if not (np.isfinite(fps) and np.isfinite(frames) and fps > 0 and frames > 0):
+        return None
+    expected_s = frames / fps
+    movie_s = _mp4_duration_s(Path(source))
+    if movie_s is not None:
+        expected_s = min(expected_s, movie_s)
+    if expected_s - read_s <= _EARLY_END_TOLERANCE_S:
+        return None
+    return {"read_s": round(read_s, 3), "expected_s": round(expected_s, 3)}
+
+
 class CaptureHandle(Protocol):
     """Minimal frame capture handle owned exclusively by one :class:`StreamSupervisor`."""
 
@@ -117,10 +230,8 @@ class OpenCvCaptureHandle:
         reported = float(self._cap.get(cv2.CAP_PROP_FPS) or 0.0)
         if fps_override is not None and np.isfinite(fps_override) and fps_override > 0:
             self._fps = float(fps_override)
-        elif np.isfinite(reported) and reported > 0:
-            self._fps = reported
         else:
-            self._fps = 30.0
+            self._fps = source_frame_rate(source, reported)
         self._closed = False
         self.last_pos_msec: float | None = None
 
@@ -302,6 +413,7 @@ class StreamSupervisor:
         # Why the reader stopped: ``error``, ``stopped``, ``limit`` (max frames or duration), or
         # ``source_ended``. Set before the queue reports end of stream.
         self.end_reason: str | None = None
+        self.media_clock = MediaClock()
         self._thread: threading.Thread | None = None
         self._start_mono = 0.0
         self._prev_delivered_mono: float | None = None
@@ -417,7 +529,6 @@ class StreamSupervisor:
         frame_idx = 0
         last_shape: tuple[int, int] | None = None
         last_emit_mono: float | None = None
-        last_media_ts: float | None = None
         disconnect_mono: float | None = None
         had_connected = False
 
@@ -593,32 +704,11 @@ class StreamSupervisor:
                                 epoch_reset = True
                             ts_s = max(0.0, now_m - self._start_mono)
                         else:
-                            # Recorded media: prefer decoded media PTS when available & monotonic
-                            # (handles VFR MP4s cleanly), falling back to frame_idx / fps.
-                            pos_ms = getattr(handle, "last_pos_msec", None)
-                            cand_ts = (
-                                float(pos_ms) / 1000.0
-                                if pos_ms is not None and np.isfinite(pos_ms) and pos_ms >= 0.0
-                                else None
+                            prev_s = self.media_clock.last_s
+                            ts_s = self.media_clock.tick(
+                                getattr(handle, "last_pos_msec", None), 1.0 / src_fps
                             )
-                            if cand_ts is not None and (
-                                (frame_idx == 0 and last_media_ts is None)
-                                or (last_media_ts is not None and cand_ts > last_media_ts)
-                            ):
-                                ts_s = cand_ts
-                                dt_s = (
-                                    1.0 / src_fps
-                                    if last_media_ts is None
-                                    else max(1e-6, ts_s - last_media_ts)
-                                )
-                            else:
-                                dt_s = 1.0 / src_fps
-                                ts_s = (
-                                    frame_idx / src_fps
-                                    if last_media_ts is None
-                                    else last_media_ts + dt_s
-                                )
-                            last_media_ts = ts_s
+                            dt_s = 1.0 / src_fps if prev_s is None else max(1e-6, ts_s - prev_s)
                         last_emit_mono = now_m
                         wall_dt = _utc_now()
 

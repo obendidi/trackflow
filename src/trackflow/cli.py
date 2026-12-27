@@ -62,6 +62,13 @@ def _user_errors() -> Iterator[None]:
         raise typer.BadParameter(str(exc)) from exc
 
 
+def _warn_ended_early(what: str, gap: dict[str, float]) -> None:
+    console.print(
+        f"[bold yellow]Warning:[/] {what} stopped at {gap['read_s']:.1f} s, but the file lists "
+        f"{gap['expected_s']:.1f} s. It may be cut off or damaged; counts cover only the part read."
+    )
+
+
 def _default_device() -> str:
     return os.environ.get("TRACKFLOW_DEFAULT_DEVICE", "").strip() or "auto"
 
@@ -367,6 +374,8 @@ def run(
                 camera_id=camera_id,
             )
 
+    if summary.source_ended_early is not None:
+        _warn_ended_early("The video", summary.source_ended_early)
     table = Table(title="Run Summary", show_header=False, box=None)
     table.add_row("Provider", f"[cyan]{summary.device}[/]")
     table.add_row(
@@ -884,6 +893,8 @@ def multi(
             max_segments=max_segments,
         )
 
+    for cam_id, gap in summary.sources_ended_early.items():
+        _warn_ended_early(f"Camera {cam_id}'s video", gap)
     table = Table(title="Multi-Camera Run Summary", show_header=False, box=None)
     table.add_row("Cameras", ", ".join(summary.cameras))
     table.add_row("Fusion Backend", f"[bold green]{summary.fusion_backend}[/]")

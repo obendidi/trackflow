@@ -268,11 +268,25 @@ def compute_homography_projection(
     dt_s = run_data["summary"].get("frame_stride", 1) / max(src_fps, 1e-3)
 
     trajectories: dict[str, list[list[float]]] = defaultdict(list)
+    prev: tuple[int, float] | None = None
+    stride = run_data["summary"].get("frame_stride", 1)
     for frame in run_data["frames"]:
+        now = (
+            (int(frame["frame_idx"]), float(frame["tracks"][0]["timestamp_s"]))
+            if frame["tracks"] and frame["tracks"][0].get("timestamp_s") is not None
+            else None
+        )
+        # Use the recorded frame spacing where both frames have a time, as the run itself did.
+        frame_dt_s = (
+            min(max(now[1] - prev[1], 1e-6), max(2.0, dt_s))
+            if now is not None and prev is not None and now[0] - prev[0] == stride
+            else dt_s
+        )
+        prev = now
         for tr in frame["tracks"]:
             fx = (float(tr["x1"]) + float(tr["x2"])) * 0.5
             fy = float(tr["y2"])
-            (wx, wy), _ = hom.observe(int(tr["track_id"]), (fx, fy), dt_s=dt_s)
+            (wx, wy), _ = hom.observe(int(tr["track_id"]), (fx, fy), dt_s=frame_dt_s)
             trajectories[str(tr["track_id"])].append([round(wx, 3), round(wy, 3)])
 
     hom.save_json(run_dir / "homography.json")

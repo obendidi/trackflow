@@ -4,6 +4,21 @@ Notable changes in each release. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+### Added
+
+- `trackflow run` and `trackflow multi` warn when a video file stops decoding more than 1 s before the duration it lists, which means it may be cut off or damaged. `summary.json` records it as `source_ended_early` (`sources_ended_early` per camera for `multi`), the HTML report shows it, and the MCP `list_runs` tool returns it. The run still finishes with exit code 0. Browser recordings that list no duration can't be checked, and damage in the middle of a file is not reported. An intact MKV or WebM whose audio runs longer than its video also gets the warning.
+
+### Changed
+
+- `timestamp_s` for video files is now each frame's own timestamp in the video instead of frame number / frame rate, as `--roll-seconds` runs already did. Variable-rate videos get different timestamps, line counts and zone times; constant-rate files change by less than a millisecond. `--fps` still spaces the frames evenly.
+- `TrackCardIndex.rebuild_from_postprocess` takes `frame_dts` (seconds per frame index) instead of a single `frame_dt_s`.
+
+### Fixed
+
+- Chrome recordings were read at 1000 fps, so most line crossings and nearly all zone time were lost and `annotated.mp4` lasted under a second. A reported rate above 120 fps is now checked against the frames' timestamps.
+- Zone time on variable-rate files follows the real time between frames, with `--roll-seconds` too. A gap longer than 2 s counts as 2 s, unless the video's normal frame spacing is longer.
+- MCP `export_clip` picks the right frames, and so the right stored privacy boxes, in variable-rate videos.
+
 ## [0.10.0] - 2026-12-06
 
 ### Added

@@ -14,6 +14,7 @@ Two different kinds of embeddings live here and must not be mixed up:
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
@@ -799,7 +800,7 @@ class TrackCardIndex:
         source_row_indices: np.ndarray,
         raw_track_ids: list[int],
         *,
-        frame_dt_s: float = 0.0,
+        frame_dts: Mapping[int, float] | None = None,
         reid_merges: int = 0,
     ) -> None:
         """Rebuild Track Cards from finalized offline post-processed records.
@@ -809,6 +810,7 @@ class TrackCardIndex:
         ``query_score`` and ``query_match`` fields in place. Never writes crops when
         ``self.crops_dir`` is ``None`` (anonymized runs).
         """
+        dts = frame_dts or {}
         old_cards = self.cards
         old_vlm_sum = self._vlm_sum
 
@@ -850,7 +852,9 @@ class TrackCardIndex:
                 if zone is not None:
                     if zone not in zones_visited:
                         zones_visited.append(zone)
-                    dwell_seconds[zone] = dwell_seconds.get(zone, 0.0) + max(0.0, frame_dt_s)
+                    dwell_seconds[zone] = dwell_seconds.get(zone, 0.0) + dts.get(
+                        int(rec["frame_idx"]), 0.0
+                    )
 
             # Pick thumbnail from the highest-confidence contributing raw card (only if unanonymized)
             thumb: str | None = None
