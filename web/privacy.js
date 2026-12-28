@@ -7,6 +7,31 @@
  */
 
 const BLUR_MARGIN = 0.08;
+// Same values as `src/trackflow/privacy.py`: masking grows with the person box.
+const BLUR_PER_SCALE = 0.06;
+const BLOCK_PER_SCALE = 0.12;
+const MIN_BLUR_PX = 16;
+const MIN_BLOCK_PX = 10;
+const HEAD_HEIGHT = 0.30;
+const HEAD_PER_WIDTH = 0.90;
+
+const personScale = (w, h) => Math.max(w, 0.4 * h);
+
+/** Blur radius (canvas px, the Gaussian sigma) for a person box. */
+export function blurRadius(w, h) {
+  return Math.max(MIN_BLUR_PX, Math.round(BLUR_PER_SCALE * personScale(w, h)));
+}
+
+/** Mosaic columns and rows for a person box. */
+export function mosaicGrid(w, h) {
+  const block = Math.max(MIN_BLOCK_PX, BLOCK_PER_SCALE * personScale(w, h));
+  return { cols: Math.max(1, Math.round(w / block)), rows: Math.max(1, Math.round(h / block)) };
+}
+
+/** Head region height: top 30%, or more when the bottom of the frame cuts the person off. */
+export function headHeight(w, h, cutOff) {
+  return Math.min(h, Math.max(8, h * HEAD_HEIGHT, cutOff ? w * HEAD_PER_WIDTH : 0));
+}
 
 let pixCanvas = null;
 let pixCtx = null;
@@ -67,7 +92,9 @@ export function drawPrivacyBackdrop(ctx, { mode, video, latestFrame, width, heig
 
   const boxes = [...rawDets, ...tracks, ...coasting]
     .filter(o => o && o.box)
-    .map(o => expandBox(o.box, width, height));
+    .map(o => expandBox(o.box, width, height))
+    // Each box repaints from the original frame, so the strongest mask has to come last.
+    .sort((a, b) => personScale(a.xmax - a.xmin, a.ymax - a.ymin) - personScale(b.xmax - b.xmin, b.ymax - b.ymin));
 
   if (mode === 'pixelate') {
     for (const { xmin, ymin, xmax, ymax } of boxes) {
@@ -75,8 +102,7 @@ export function drawPrivacyBackdrop(ctx, { mode, video, latestFrame, width, heig
       const rh = Math.max(4, Math.round(ymax - ymin));
       const x = Math.max(0, Math.floor(xmin));
       const y = Math.max(0, Math.floor(ymin));
-      const bw = Math.max(4, Math.floor(rw / 10));
-      const bh = Math.max(4, Math.floor(rh / 10));
+      const { cols: bw, rows: bh } = mosaicGrid(rw, rh);
       const { pixCanvas: sc, pixCtx: sctx } = ensurePixScratch(bw, bh);
       sctx.imageSmoothingEnabled = true;
       sctx.clearRect(0, 0, bw, bh);
@@ -93,17 +119,18 @@ export function drawPrivacyBackdrop(ctx, { mode, video, latestFrame, width, heig
   for (const { xmin, ymin, xmax, ymax } of boxes) {
     const w = Math.max(4, xmax - xmin);
     const h = Math.max(4, ymax - ymin);
+    const filter = `blur(${blurRadius(w, h)}px)`;
     ctx.save();
-    ctx.filter = 'blur(16px)';
+    ctx.filter = filter;
     ctx.beginPath();
     if (mode === 'face-blur') {
-      const fh = Math.max(8, h * 0.30);
+      const fh = headHeight(w, h, ymax >= height);
       ctx.ellipse(xmin + w * 0.5, ymin + fh * 0.5, w * 0.42, fh * 0.5, 0, 0, Math.PI * 2);
     } else {
       ctx.rect(xmin, ymin, w, h);
     }
     ctx.clip();
-    if (ctx.filter === 'blur(16px)' && 'filter' in CanvasRenderingContext2D.prototype) {
+    if (ctx.filter === filter && 'filter' in CanvasRenderingContext2D.prototype) {
       ctx.drawImage(latestFrame, 0, 0, width, height);
     } else {
       ctx.fillStyle = '#14171f';

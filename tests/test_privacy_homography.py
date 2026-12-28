@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from trackflow.homography import DwellZone, FloorplanHomography
 from trackflow.privacy import (
@@ -44,6 +45,65 @@ def test_privacy_blurs_unconfirmed_detections_too() -> None:
         out = PrivacyAnonymizer(mode=mode).apply(frame, [], detections=[det])  # type: ignore[arg-type]
         assert not np.array_equal(out[35:65, 50:110], frame[35:65, 50:110]), mode
         assert np.array_equal(out[0:10, 0:10], frame[0:10, 0:10]), mode
+
+
+def _portrait(size: int) -> tuple[np.ndarray, Detection]:
+    """A head-and-shoulders shot: dark eyes and mouth on a light face, cut off by the frame."""
+    import cv2
+
+    frame = np.full((size, size, 3), 90, dtype=np.uint8)
+
+    def ellipse(cx: float, cy: float, rx: float, ry: float, value: int) -> None:
+        center, axes = (int(cx * size), int(cy * size)), (int(rx * size), int(ry * size))
+        cv2.ellipse(frame, center, axes, 0, 0, 360, (value,) * 3, -1)
+
+    ellipse(0.5, 0.45, 0.22, 0.32, 200)
+    ellipse(0.41, 0.38, 0.05, 0.025, 20)
+    ellipse(0.59, 0.38, 0.05, 0.025, 20)
+    ellipse(0.5, 0.62, 0.09, 0.025, 20)
+    box = (0.1 * size, 0.08 * size, 0.9 * size, float(size))
+    return frame, Detection(bbox=box, confidence=0.9, class_id=0, class_name="person")
+
+
+@pytest.mark.parametrize("size", [240, 720, 2160])
+@pytest.mark.parametrize("mode", ["blur", "pixelate", "face-blur"])
+def test_privacy_hides_facial_features_at_any_size(mode: str, size: int) -> None:
+    """The mask has to scale with the person: a fixed kernel leaves a 4K close-up readable."""
+    frame, det = _portrait(size)
+    out = PrivacyAnonymizer(mode=mode).apply(frame, [], detections=[det])  # type: ignore[arg-type]
+
+    def contrast(img: np.ndarray, x: float, y: float) -> int:
+        """Brightness step from a feature to the skin just above it."""
+        at = lambda row: int(img[int(row * size), int(x * size), 0])  # noqa: E731
+        return abs(at(y) - at(y - 0.05))
+
+    for x, y in ((0.41, 0.38), (0.59, 0.38), (0.5, 0.62)):
+        assert contrast(frame, x, y) == 180
+        assert contrast(out, x, y) < 60, (x, y)
+
+
+def test_privacy_stays_strong_when_only_a_sliver_of_a_close_person_is_visible() -> None:
+    rng = np.random.default_rng(1)
+    frame = np.repeat(np.repeat(rng.integers(0, 255, (54, 96, 3), np.uint8), 20, 0), 20, 1)
+    det = Detection(bbox=(0, 100, 160, 1000), confidence=0.9, class_id=0, class_name="person")
+    out = PrivacyAnonymizer(mode="blur").apply(frame, [], detections=[det])
+    # 20 px checks are finer than the blur for a 900 px tall person, so they average out.
+    assert out[200:900, 20:140].std() < 0.35 * frame[200:900, 20:140].std()
+
+
+def test_face_blur_covers_more_than_the_top_only_when_the_frame_cuts_the_person_off() -> None:
+    rng = np.random.default_rng(2)
+    frame = rng.integers(0, 255, size=(400, 400, 3), dtype=np.uint8)
+    anon = PrivacyAnonymizer(mode="face-blur")
+
+    cut_off = Detection(bbox=(100, 100, 300, 400), confidence=0.9, class_id=0, class_name="person")
+    out = anon.apply(frame, [], detections=[cut_off])
+    assert not np.array_equal(out[240:260, 190:210], frame[240:260, 190:210])
+
+    # Arms out, whole body in view: only the top 30% is the head.
+    full_body = Detection(bbox=(100, 50, 300, 350), confidence=0.9, class_id=0, class_name="person")
+    out = anon.apply(frame, [], detections=[full_body])
+    assert np.array_equal(out[150:], frame[150:])
 
 
 def test_privacy_dedup_preserves_full_pixel_coverage() -> None:

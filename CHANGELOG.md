@@ -4,6 +4,10 @@ Notable changes in each release. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+### Fixed
+
+- `--anonymize blur`, `pixelate` and `face-blur` left people close to the camera recognizable, because the blur width (31 px) and mosaic blocks (10 px) were fixed. Both now grow with the person box, in the browser playground too. `face-blur` also covers more than the top 30% of the box when the bottom of the frame cuts the person off. Videos anonymized by earlier versions keep the weak masking, so rerun them from the source if they show people close up.
+
 ## [0.10.1] - 2026-12-28
 
 ### Added
