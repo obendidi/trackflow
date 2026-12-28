@@ -1413,6 +1413,7 @@ class TrackflowPipeline:
             pending_epoch_reset = False
             last_processed_gen: int | None = None
             last_processed_ts: float | None = None
+            last_processed_mono = time.monotonic()
             delivered_pp_frame = 0
 
             status = LiveStatusWriter(
@@ -1583,6 +1584,15 @@ class TrackflowPipeline:
                         cap_s = max_gap_s if supervisor.is_live else max(max_gap_s, nominal_dt)
                         eff_dt = min(max(frame_dt, 1e-6), cap_s)
                     last_processed_ts = sf.timestamp_s
+                    # The camera (or a slow detector) skipped this time, so nothing in it was counted.
+                    if (
+                        rolling is not None
+                        and supervisor.is_live
+                        and sf.capture_monotonic_s - last_processed_mono
+                        > max(max_gap_s, 1.5 * nominal_dt)
+                    ):
+                        rolling.record_gap(last_frame_utc, sf.wall_time_utc)
+                    last_processed_mono = sf.capture_monotonic_s
 
                     fr, dets, raw_track_ids = self._process_frame(
                         frame_bgr,

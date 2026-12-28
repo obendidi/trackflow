@@ -4,8 +4,13 @@ Notable changes in each release. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+### Added
+
+- MCP `query_line_counts`, `query_dwell` and `query_sql` return `coverage` for `run_id` queries on `--roll-seconds` runs too, so a count over data that `--max-segments` deleted no longer looks like a real zero. Multi-camera runs don't have it yet.
+
 ### Fixed
 
+- MCP `coverage` leaves out time when a live camera sent no frames for more than 2 s, such as a dropped connection or a slow start. It counted as recorded, so an outage read as "nobody came". `manifest.json` lists these stretches in `gaps_utc`; runs recorded by earlier versions don't have them.
 - `--anonymize blur`, `pixelate` and `face-blur` left people close to the camera recognizable, because the blur width (31 px) and mosaic blocks (10 px) were fixed. Both now grow with the person box, in the browser playground too. `face-blur` also covers more than the top 30% of the box when the bottom of the frame cuts the person off. Videos anonymized by earlier versions keep the weak masking, so rerun them from the source if they show people close up.
 
 ## [0.10.1] - 2026-12-28
