@@ -867,6 +867,8 @@ class RollingObservationWriter:
         # Latest ``wall_time_utc`` deleted by ``max_segments``, per kind of segment. Kinds roll
         # only when they have rows, so each one's history reaches back to a different time.
         self._deleted_through: dict[str, str] = {}
+        # ``[last frame before, first frame after]`` wall times of each stretch without frames.
+        self._gaps: list[list[str]] = []
         self.total_rows_written = 0
         self.segments_rotated = 0
         self._closed = False
@@ -901,6 +903,10 @@ class RollingObservationWriter:
             self._complete_through is None or wall_time_utc > self._complete_through
         ):
             self._complete_through = wall_time_utc
+
+    def record_gap(self, after: datetime | None, before: datetime) -> None:
+        """Record that no frame arrived between ``after`` (``None``: the run's start) and ``before``."""
+        self._gaps.append([self._start_utc if after is None else _utc_iso(after), _utc_iso(before)])
 
     def append_track(self, record: dict[str, Any]) -> bool:
         """Buffer one observation row; returns ``True`` if this call triggered a segment roll."""
@@ -1044,6 +1050,17 @@ class RollingObservationWriter:
             self._closed_cards.append(f"segments/{final_cd.name}")
             to_unlink.extend(self._collect_evictions(self._closed_cards, "cards"))
 
+        if {self.table_prefix, "events"} <= self._deleted_through.keys():
+            # Coverage starts after these times anyway, so older gaps no longer matter.
+            kept_from = min(
+                datetime.fromisoformat(self._deleted_through[kind].replace("Z", "+00:00"))
+                for kind in (self.table_prefix, "events")
+            )
+            self._gaps = [
+                g for g in self._gaps
+                if datetime.fromisoformat(g[1].replace("Z", "+00:00")) > kept_from
+            ]
+
         self.segments_rotated += 1
         self.closed_through_utc = self._complete_through
         # Publish the updated manifest BEFORE unlinking evicted segments so live readers never race.
@@ -1085,6 +1102,7 @@ class RollingObservationWriter:
             },
             "segment_times": dict(self._segment_times),
             "deleted_through_utc": dict(self._deleted_through),
+            "gaps_utc": list(self._gaps),
             **self._extra_manifest,
         }
         if health is not None:

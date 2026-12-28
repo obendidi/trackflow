@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import json
 import shutil
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 
 pytest.importorskip("duckdb")
 
 import trackflow.mcp_server as mcp_server
 import trackflow.streaming as streaming
+from trackflow import Detection, TrackflowPipeline
 from trackflow.mcp_server import TrackflowQueryService
 from trackflow.sinks import PARQUET_SCHEMA, TRACK_COLUMN_DOCS
 from trackflow.streaming import RollingObservationWriter
@@ -171,11 +174,63 @@ def test_coverage_leaves_out_segments_deleted_by_max_segments(
     sql_from = "2026-12-05T08:07:15Z" if from_0_10_0 else kept_from
     assert sql["coverage"] == [[sql_from, "2026-12-05T08:09:00Z"]]
     assert sql["rows"] == [{"n": 120}]
+    # The same window asked by run_id says the same.
+    by_run = {**window, "camera_id": None}
+    assert service.query_dwell("run-a", **by_run)["coverage"] == dwell["coverage"]
     if not from_0_10_0:
         # Events only fill a segment when something happens, so theirs reach back further.
         assert service.query_line_counts(**window)["coverage"] == [
             ["2026-12-05T08:06:45.000001Z", "2026-12-05T08:09:00Z"]
         ]
+
+
+def test_coverage_leaves_out_time_the_camera_sent_no_frames(tmp_path: Path) -> None:
+    class Capture:
+        """Connects slowly, then sends 60 frames with a dropout in the middle."""
+
+        fps = 30.0
+        i = 0
+
+        def read(self) -> tuple[bool, np.ndarray | None]:
+            time.sleep({0: 0.8, 30: 0.8}.get(self.i, 0.01))
+            self.i += 1
+            return self.i <= 60, np.zeros((100, 100, 3), np.uint8)
+
+        def close(self) -> None:
+            pass
+
+    class Person:
+        def detect(self, frame_bgr: np.ndarray) -> list[Detection]:
+            return [Detection((40.0, 20.0, 60.0, 80.0), 0.9, 0, "person")]
+
+    TrackflowPipeline(detector=Person()).run(
+        "rtsp://fake/door",
+        output_dir=tmp_path / "run-a",
+        save_video=False,
+        reconnect=False,
+        roll_seconds=0.1,
+        max_gap_s=0.4,
+        camera_id="door",
+        capture_factory=lambda *_: Capture(),
+    )
+    service = TrackflowQueryService(tmp_path)
+    manifest = json.loads((tmp_path / "run-a" / "manifest.json").read_text())
+    slow_start, dropout = manifest["gaps_utc"]
+    assert slow_start[0] == manifest["start_wall_time_utc"]
+    expected = [[slow_start[1], dropout[0]], [dropout[1], manifest["closed_through_utc"]]]
+    assert service.query_line_counts("run-a")["coverage"] == expected
+    by_camera = service.query_line_counts(
+        camera_id="door", min_wall_time_utc=manifest["start_wall_time_utc"]
+    )
+    assert by_camera["coverage"] == expected
+    # Every recorded row is inside the coverage.
+    rows = service.query_sql(
+        "run-a", "SELECT DISTINCT epoch_us(wall_time_utc) AS t FROM tracks", limit=2000
+    )["rows"]
+    spans = [[datetime.fromisoformat(t.replace("Z", "+00:00")) for t in s] for s in expected]
+    epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    seen = [epoch + timedelta(microseconds=r["t"]) for r in rows]
+    assert len(seen) > 30 and all(any(a <= t <= b for a, b in spans) for t in seen)
 
 
 def test_the_same_track_id_in_two_runs_is_two_tracks(door_camera: dict[str, Any]) -> None:
