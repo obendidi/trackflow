@@ -17,7 +17,10 @@ pytest.importorskip("duckdb")
 import trackflow.mcp_server as mcp_server
 import trackflow.streaming as streaming
 from trackflow import Detection, TrackflowPipeline
+from trackflow.homography import FloorplanHomography
+from trackflow.lines import CountingLine
 from trackflow.mcp_server import TrackflowQueryService
+from trackflow.multicam import CameraSpec, MultiCameraPipeline
 from trackflow.sinks import PARQUET_SCHEMA, TRACK_COLUMN_DOCS
 from trackflow.streaming import RollingObservationWriter
 from trackflow.types import Track
@@ -231,6 +234,138 @@ def test_coverage_leaves_out_time_the_camera_sent_no_frames(tmp_path: Path) -> N
     epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
     seen = [epoch + timedelta(microseconds=r["t"]) for r in rows]
     assert len(seen) > 30 and all(any(a <= t <= b for a, b in spans) for t in seen)
+
+
+def _record_multicam_run(run_dir: Path, *silent_at: dict[int, float] | None, **run_kwargs: Any) -> None:
+    """Cameras at 20 fps see one person pace across the line "mid".
+
+    Each ``silent_at`` is a camera: the seconds it pauses before the given frames, or ``None``
+    for one that never connects.
+    """
+
+    class Capture:
+        fps = 20.0
+        i = 0
+
+        def __init__(self, pauses: dict[int, float] | None) -> None:
+            if pauses is None:
+                raise RuntimeError("camera offline")
+            self.pauses = pauses
+
+        def read(self) -> tuple[bool, np.ndarray]:
+            time.sleep(self.pauses.get(self.i, 0.05))
+            self.i += 1
+            frame = np.zeros((100, 100, 3), np.uint8)
+            frame[0, 0] = int(50 + 30 * np.sin(time.monotonic() * 4))
+            return True, frame
+
+        def close(self) -> None:
+            pass
+
+    class Person:
+        def detect(self, frame_bgr: np.ndarray) -> list[Detection]:
+            x = float(frame_bgr[0, 0, 0])
+            return [Detection((x - 10, 20.0, x + 10, 60.0), 0.9, 0, "person")]
+
+    corners = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)]
+    floor = [(x / 10, y / 10) for x, y in corners]
+    MultiCameraPipeline(
+        [
+            CameraSpec(
+                f"cam{i}",
+                f"rtsp://fake/{i}",
+                FloorplanHomography(corners, floor, 10.0, 10.0),
+                capture_factory=lambda *_, pauses=pauses: Capture(pauses),
+            )
+            for i, pauses in enumerate(silent_at)
+        ],
+        detector=Person(),
+        min_hits=1,
+        world_lines=[CountingLine("mid", (5.0, 0.0), (5.0, 10.0))],
+    ).run(output_dir=run_dir, **run_kwargs)
+
+
+def _inside(when: str, spans: list[list[str]]) -> bool:
+    return any(_utc(a) <= _utc(when) <= _utc(b) for a, b in spans)
+
+
+def _utc(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def test_multicam_coverage_is_when_every_camera_recorded(tmp_path: Path) -> None:
+    # cam1 drops out for 2.3 s after half a second, and is silent again when the run ends.
+    _record_multicam_run(
+        tmp_path / "run", {}, {10: 2.3, 20: 60.0}, roll_seconds=0.2, max_duration_s=4.0, read_timeout_s=0.1
+    )
+    service = TrackflowQueryService(tmp_path)
+    manifest = json.loads((tmp_path / "run" / "manifest.json").read_text())
+    ((left, back),) = manifest["camera_gaps_utc"]["cam1"]
+    assert 2.0 < (_utc(back) - _utc(left)).total_seconds() < 2.8
+    assert manifest["camera_gaps_utc"]["cam0"] == []
+
+    start, end = manifest["start_wall_time_utc"], manifest["closed_through_utc"]
+    last = manifest["camera_last_frame_utc"]
+    cam1 = [[start, left], [back, last["cam1"]]]
+    assert _utc(last["cam1"]) < _utc(end) - timedelta(seconds=0.2)
+    dwell = service.query_dwell("run")
+    assert dwell["coverage_by_camera"] == {"cam0": [[start, last["cam0"]]], "cam1": cam1}
+    assert dwell["coverage"] == cam1
+
+    # Every row of a camera is inside its own coverage, though cam0 goes on without cam1.
+    res = service.query_sql(
+        "run", "SELECT DISTINCT camera_id, strftime(wall_time_utc AT TIME ZONE 'UTC', "
+        "'%Y-%m-%dT%H:%M:%S.%fZ') AS t FROM camera_tracks", limit=2000
+    )
+    for row in res["rows"]:
+        assert _inside(row["t"], res["coverage_by_camera"][row["camera_id"]]), row
+    assert sum(not _inside(r["t"], res["coverage"]) for r in res["rows"]) > 20
+
+    # Crossings carry clock times, so a window can be asked for; its halves add up to the whole.
+    def crossings(**window: str) -> int:
+        counts = service.query_line_counts("run", **window)
+        assert all(_utc(a) >= _utc(window.get("min_wall_time_utc", start)) for a, _ in counts["coverage"])
+        return sum(c["count_in"] + c["count_out"] for c in counts["crossings"])
+
+    assert crossings() >= 2
+    assert crossings(max_wall_time_utc=back) + crossings(min_wall_time_utc=back) == crossings()
+
+
+def test_multicam_coverage_is_empty_when_a_camera_never_connects(tmp_path: Path) -> None:
+    _record_multicam_run(
+        tmp_path / "run", {}, None, roll_seconds=0.2, max_duration_s=1.0, read_timeout_s=0.1
+    )
+    res = TrackflowQueryService(tmp_path).query_dwell("run")
+    assert res["coverage"] == res["coverage_by_camera"]["cam1"] == []
+    assert len(res["coverage_by_camera"]["cam0"]) == 1
+
+
+def test_multicam_coverage_leaves_out_deleted_segments(tmp_path: Path) -> None:
+    _record_multicam_run(
+        tmp_path / "run", {}, {}, roll_seconds=0.2, max_segments=2, max_duration_s=2.0, read_timeout_s=0.1
+    )
+    service = TrackflowQueryService(tmp_path)
+    oldest = service.query_sql(
+        "run",
+        "SELECT (SELECT min(wall_time_utc) FROM world_tracks)::VARCHAR AS world, "
+        "(SELECT min(wall_time_utc) FROM camera_tracks)::VARCHAR AS cam",
+    )
+    # SQL can read either table, so it is covered only from where both still have rows (just after
+    # that instant if a segment ended partway through it).
+    newest_start = max(_utc(t.replace(" ", "T")) for t in oldest["rows"][0].values())
+    ((sql_from, _),) = oldest["coverage"]
+    assert timedelta(microseconds=-1) <= newest_start - _utc(sql_from) < timedelta(seconds=0.3)
+    manifest = json.loads((tmp_path / "run" / "manifest.json").read_text())
+    ((dwell_from, _),) = service.query_dwell("run")["coverage"]
+    deleted = _utc(manifest["deleted_through_utc"]["world_tracks"])
+    assert _utc(dwell_from) == deleted + timedelta(microseconds=1)
+
+    # Multi-camera runs from 0.10.1 never set closed_through_utc, so they can't report coverage.
+    for key in ("camera_last_frame_utc", "camera_gaps_utc"):
+        del manifest[key]
+    manifest["closed_through_utc"] = None
+    (tmp_path / "run" / "manifest.json").write_text(json.dumps(manifest))
+    assert "coverage" not in service.query_dwell("run")
 
 
 def test_the_same_track_id_in_two_runs_is_two_tracks(door_camera: dict[str, Any]) -> None:
