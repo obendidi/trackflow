@@ -18,6 +18,7 @@ Notable changes in each release. The format follows [Keep a Changelog](https://k
 - Chrome recordings were read at 1000 fps, so most line crossings and nearly all zone time were lost and `annotated.mp4` lasted under a second. A reported rate above 120 fps is now checked against the frames' timestamps.
 - Zone time on variable-rate files follows the real time between frames, with `--roll-seconds` too. A gap longer than 2 s counts as 2 s, unless the video's normal frame spacing is longer.
 - MCP `export_clip` picks the right frames, and so the right stored privacy boxes, in variable-rate videos.
+- MCP camera queries no longer report time deleted by `--max-segments` as recorded. `coverage` still included it, so an agent asking about last week got zero crossings instead of "unknown". `manifest.json` now records `deleted_through_utc` for each kind of segment. For runs recorded by 0.10.0, `coverage` starts at the oldest segment left if earlier ones may have been deleted.
 
 ## [0.10.0] - 2026-12-06
 

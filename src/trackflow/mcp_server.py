@@ -13,7 +13,7 @@ import re
 import threading
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -96,8 +96,8 @@ _SCHEMA_NOTES = [
     "On a live run, rows and events before closed_through_utc are final.",
     "tracks_canonical applies Re-ID merges from id_aliases; tracks keeps the original IDs.",
     "Camera queries (camera_id + a UTC window) read the camera's --roll-seconds runs, cut to the "
-    "window. coverage lists the parts of the window some run recorded; outside it, data is missing, "
-    "not zero.",
+    "window. coverage lists the parts of the window some run recorded and still has; outside it, "
+    "data is missing or was deleted by --max-segments, not zero.",
 ]
 
 
@@ -136,6 +136,28 @@ def _overlaps(span: list[str] | None, window: tuple[datetime, datetime] | None) 
         return True
     first, last = _parse_utc(span[0]), _parse_utc(span[1])
     return first is None or last is None or (last >= window[0] and first < window[1])
+
+
+def _retained_from(manifest: dict[str, Any], kinds: tuple[str, ...], start: datetime) -> datetime:
+    """When a run's remaining data of all ``kinds`` begins: ``start``, or after what was deleted."""
+    begins = [start]
+    deleted = manifest.get("deleted_through_utc")
+    for kind in kinds:
+        if deleted is not None:
+            through = _parse_utc(deleted.get(kind))
+            if through is not None:
+                # Part of the frame at ``through`` may have been in the deleted segment.
+                begins.append(through + timedelta(microseconds=1))
+            continue
+        # Trackflow 0.10.0 did not record deletions. A first file numbered above 1 may mean older
+        # ones were deleted, so claim nothing before it.
+        paths = manifest.get("segments", {}).get(kind) or []
+        if paths and int(Path(paths[0]).stem.rpartition("_")[2]) > 1:
+            span = manifest.get("segment_times", {}).get(paths[0])
+            first = _parse_utc(span[0]) if span else None
+            if first is not None:
+                begins.append(first)
+    return max(begins)
 
 
 def _segment_paths(
@@ -177,7 +199,7 @@ class _Scope:
     camera_id: str | None = None
     start: datetime | None = None
     end: datetime | None = None
-    # Parts of the window that some run recorded, as [first, last] ISO pairs.
+    # Parts of the window that some run recorded and still has, as [first, last] ISO pairs.
     coverage: list[list[str]] = field(default_factory=list)
     closed_through_utc: str | None = None
 
@@ -357,8 +379,14 @@ class TrackflowQueryService:
         camera_id: str | None,
         min_wall_time_utc: str | None,
         max_wall_time_utc: str | None,
+        *,
+        kinds: tuple[str, ...] = ("tracks", "events"),
     ) -> _Scope:
-        """Resolve a query to one run, or to the ``--roll-seconds`` runs of a camera in a window."""
+        """Resolve a query to one run, or to the ``--roll-seconds`` runs of a camera in a window.
+
+        ``kinds`` are the segments the query reads. ``coverage`` leaves out times for which
+        ``--max-segments`` has deleted any of them.
+        """
         if (run_id is None) == (camera_id is None):
             raise ValueError("Pass either run_id or camera_id.")
         if run_id is not None:
@@ -378,6 +406,7 @@ class TrackflowQueryService:
             raise ValueError("max_wall_time_utc must be after min_wall_time_utc.")
 
         matched: list[tuple[datetime, datetime, _RunRef, str]] = []
+        spans: list[tuple[datetime, datetime]] = []
         for run_dir, manifest in self._camera_runs(camera_id):
             # A run holds final data from its start up to its closed_through_utc watermark.
             first = _parse_utc(manifest.get("start_wall_time_utc"))
@@ -386,10 +415,12 @@ class TrackflowQueryService:
                 continue
             ref = _RunRef(self._rel(run_dir), run_dir, camera_id, until=last)
             matched.append((first, last, ref, str(manifest["closed_through_utc"])))
+            lo, hi = max(_retained_from(manifest, kinds, first), start), min(last, end)
+            if lo <= hi:
+                spans.append((lo, hi))
         matched.sort(key=lambda m: m[0])
         coverage: list[list[datetime]] = []
-        for first, last, _, _ in matched:
-            lo, hi = max(first, start), min(last, end)
+        for lo, hi in sorted(spans):
             if coverage and lo <= coverage[-1][1]:
                 coverage[-1][1] = max(coverage[-1][1], hi)
             else:
@@ -858,7 +889,9 @@ class TrackflowQueryService:
         Tracks are told apart by ``(run_id, track_id)``, so a camera window that spans a restart
         never merges two people who got the same ID in different runs.
         """
-        scope = self._scope(run_id, camera_id, min_wall_time_utc, max_wall_time_utc)
+        scope = self._scope(
+            run_id, camera_id, min_wall_time_utc, max_wall_time_utc, kinds=("tracks",)
+        )
         run_meta = {ref.run_id: self._read_run_meta(ref.run_dir) for ref in scope.runs}
         summary, manifest = run_meta[scope.runs[0].run_id] if scope.camera_id is None else ({}, None)
         summary_totals = (
@@ -1008,7 +1041,9 @@ class TrackflowQueryService:
         With ``camera_id``, ``crossings`` add up every run of the camera in the window, buckets
         start at ``min_wall_time_utc``, and there are no run ``totals``.
         """
-        scope = self._scope(run_id, camera_id, min_wall_time_utc, max_wall_time_utc)
+        scope = self._scope(
+            run_id, camera_id, min_wall_time_utc, max_wall_time_utc, kinds=("events",)
+        )
         by_camera = scope.camera_id is not None
         if by_camera and bucket_seconds is not None and bucket_seconds <= 0:
             raise ValueError("bucket_seconds must be positive.")
@@ -1410,7 +1445,8 @@ def create_mcp_server(
 
         Pass run_id for one run, or camera_id with min_wall_time_utc (and optionally
         max_wall_time_utc, default now) to cover every --roll-seconds run of that camera in the
-        UTC window [min, max). coverage lists the parts of the window some run recorded."""
+        UTC window [min, max). coverage lists the parts of the window some run recorded
+        and still has; outside it the time is unknown, not zero."""
         return service.query_dwell(
             run_id,
             camera_id=camera_id,
@@ -1446,9 +1482,10 @@ def create_mcp_server(
         window [min_wall_time_utc, max_wall_time_utc), e.g. "2026-12-04T14:00:00Z".
         With camera_id and min_wall_time_utc (max defaults to now): crossings add up every
         --roll-seconds run of the camera in the window, even across restarts, and buckets start
-        at min_wall_time_utc. coverage lists the parts of the window some run recorded; outside
-        it the count is unknown, not zero. Only data before closed_through_utc is final: keep
-        max_wall_time_utc at or below it and the same window always returns the same counts."""
+        at min_wall_time_utc. coverage lists the parts of the window some run recorded and still
+        has; outside it the count is unknown, not zero. Only data before closed_through_utc is
+        final: keep max_wall_time_utc at or below it and the same window returns the same counts
+        until --max-segments deletes it, which shrinks coverage."""
         return service.query_line_counts(
             run_id,
             camera_id=camera_id,

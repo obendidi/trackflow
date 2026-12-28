@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -37,6 +38,7 @@ def _record_camera_run(
     *,
     close: bool = True,
     roll_rows: int = 60,
+    max_segments: int | None = None,
 ) -> list[datetime]:
     """One person (track 1) in zone "aisle" every second; a door crossing every 30 s.
 
@@ -44,7 +46,11 @@ def _record_camera_run(
     """
     monkeypatch.setattr(streaming, "_utc_now", lambda: start)
     writer = RollingObservationWriter(
-        run_dir, roll_seconds=3600, roll_rows=roll_rows, extra_manifest={"camera_id": camera_id}
+        run_dir,
+        roll_seconds=3600,
+        roll_rows=roll_rows,
+        max_segments=max_segments,
+        extra_manifest={"camera_id": camera_id},
     )
     monkeypatch.undo()
     crossings: list[datetime] = []
@@ -128,6 +134,48 @@ def test_a_camera_window_adds_up_its_runs_and_reports_the_gap(door_camera: dict[
         "2026-12-05T08:05:20Z": sum(1 for t in expected if t < split),
         "2026-12-05T08:10:20Z": sum(1 for t in expected if t >= split),
     }
+
+
+@pytest.mark.parametrize("from_0_10_0", [False, True])
+def test_coverage_leaves_out_segments_deleted_by_max_segments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, from_0_10_0: bool
+) -> None:
+    # Ten one-minute segments, of which --max-segments keeps the last three (08:07-08:10).
+    crossings = _record_camera_run(
+        monkeypatch, tmp_path / "run-a", "door", T0, 600, max_segments=3
+    )
+    kept_from = "2026-12-05T08:06:59.000001Z"
+    if from_0_10_0:  # its manifests don't say what was deleted
+        path = tmp_path / "run-a" / "manifest.json"
+        manifest = json.loads(path.read_text())
+        del manifest["deleted_through_utc"]
+        path.write_text(json.dumps(manifest))
+        kept_from = "2026-12-05T08:07:00Z"
+    service = TrackflowQueryService(tmp_path)
+
+    lo, hi = T0 + timedelta(minutes=1), T0 + timedelta(minutes=5)
+    window = {"camera_id": "door", "min_wall_time_utc": _iso(lo), "max_wall_time_utc": _iso(hi)}
+    assert sum(lo <= t < hi for t in crossings) == 8
+    counts = service.query_line_counts(**window)
+    # Those eight crossings are deleted, so the window is unknown, not a recorded zero.
+    assert (counts["crossings"], counts["coverage"]) == ([], [])
+    assert service.query_dwell(**window)["coverage"] == []
+
+    # A window that is partly deleted is covered only where data is left.
+    window["max_wall_time_utc"] = _iso(T0 + timedelta(minutes=9))
+    dwell = service.query_dwell(**window)
+    assert dwell["coverage"] == [[kept_from, "2026-12-05T08:09:00Z"]]
+    assert dwell["zones"][0]["observations"] == 120
+    sql = service.query_sql(None, "SELECT count(*) AS n FROM tracks", **window)
+    # SQL can read any view, so it is covered only where both tracks and events are left.
+    sql_from = "2026-12-05T08:07:15Z" if from_0_10_0 else kept_from
+    assert sql["coverage"] == [[sql_from, "2026-12-05T08:09:00Z"]]
+    assert sql["rows"] == [{"n": 120}]
+    if not from_0_10_0:
+        # Events only fill a segment when something happens, so theirs reach back further.
+        assert service.query_line_counts(**window)["coverage"] == [
+            ["2026-12-05T08:06:45.000001Z", "2026-12-05T08:09:00Z"]
+        ]
 
 
 def test_the_same_track_id_in_two_runs_is_two_tracks(door_camera: dict[str, Any]) -> None:

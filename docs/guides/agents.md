@@ -92,7 +92,7 @@ A restarted camera writes a new run folder with the same `--camera-id`; `live_st
 Each restart writes a new run folder, and track IDs start again at 1. To ask about a time window whatever happened to the process, pass `camera_id` and `min_wall_time_utc` instead of `run_id` to `query_line_counts`, `query_dwell`, or `query_sql`. `max_wall_time_utc` defaults to now, and the window is `[min, max)`.
 
 - The views hold the rows of every `--roll-seconds` run of that camera, cut to the window and to each run's `closed_through_utc`, with `run_id` and `camera_id` columns. A track is `(run_id, track_id)`: the same ID in two runs is two people.
-- `coverage` lists the parts of the window that some run recorded. Outside it the camera was not recording, so counts there are unknown, not zero.
+- `coverage` lists the parts of the window that some run recorded and still has. Outside it the camera was not recording, or `--max-segments` has deleted the data, so counts there are unknown, not zero.
 - Runs recorded without `--roll-seconds`, or by Trackflow 0.9.0 and earlier (no camera id), are reachable by `run_id` only.
 
 Rows that post-processing filled in between detections have `observed = false`. Count observed rows for "how many people were visible at 14:03", and all rows for "who was present".
