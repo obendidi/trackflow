@@ -208,7 +208,7 @@ def run(
         str,
         typer.Option(
             "--anonymize",
-            help="Privacy mode: none, blur, pixelate, face-blur (top 30% of each person box), skeleton.",
+            help="Privacy mode: none, blur, pixelate, face-blur (top of each person box), skeleton.",
         ),
     ] = "none",
     save_crops: Annotated[

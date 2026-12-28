@@ -2,7 +2,9 @@
 
 Best effort, not a guarantee: every box the detector produced (any score, including people not yet
 confirmed as tracks) plus briefly-missed tracks is anonymized, with a margin. A person the detector
-never finds in a frame is not. ``face-blur`` assumes the head is in the top 30% of the box.
+never finds in a frame is not. Blur width and mosaic blocks grow with the person box, so a close-up
+is hidden as well as someone far away. ``face-blur`` guesses the head region: the
+top 30% of the box, or more when the bottom of the frame cuts the person off.
 ``skeleton`` draws a fixed stick figure inside each track box (no pose estimation) on a blank
 canvas, so no video pixels are written at all.
 """
@@ -35,15 +37,54 @@ def _track_color(track_id: int) -> tuple[int, int, int]:
     return palette[track_id % len(palette)]
 
 
-def _fast_gaussian_blur(roi: np.ndarray, kernel_size: int) -> np.ndarray:
-    """Gaussian blur with 2x downscale-blur-upsample for large ROIs and wide kernels."""
+# Tuned on real 4K close-ups: macOS face detection found every face at a fixed 31 px kernel and none
+# from a blur of 0.04 up. `web/privacy.js` uses the same values.
+_BLUR_PER_SCALE = 0.06  # Gaussian sigma / person scale
+_BLOCK_PER_SCALE = 0.12  # mosaic block side / person scale
+_MIN_BLOCK_PX = 10.0
+_HEAD_HEIGHT = 0.30  # head region / box height
+_HEAD_PER_WIDTH = 0.90  # head region / box width, for people cut off by the bottom of the frame
+
+
+def _person_scale(width: float, height: float) -> float:
+    """Size that masking strength follows: box width, or 40% of the height for a narrow box.
+
+    The height keeps the mask strong when only a sliver of a nearby person is visible.
+    """
+    return max(float(width), 0.4 * float(height))
+
+
+def _head_height(width: int, height: int, *, cut_off: bool) -> int:
+    """Rows from the top of the box that ``face-blur`` treats as the head.
+
+    When the frame cuts the body off, the head fills more of the box than 30%, up to all of it.
+    """
+    rows = int(height * _HEAD_HEIGHT)
+    if cut_off:
+        rows = max(rows, int(width * _HEAD_PER_WIDTH))
+    return min(height, max(8, rows))
+
+
+def _gaussian_blur(roi: np.ndarray, sigma: float) -> np.ndarray:
+    """Gaussian blur, computed on a downscaled copy so wide blurs stay cheap."""
     rh, rw = roi.shape[:2]
-    if kernel_size >= 21 and rh >= 32 and rw >= 32:
-        half_k = max(5, (kernel_size // 2) | 1)
-        small = cv2.resize(roi, (max(2, rw // 2), max(2, rh // 2)), interpolation=cv2.INTER_AREA)
-        blurred_small = cv2.GaussianBlur(small, (half_k, half_k), 0)
-        return cv2.resize(blurred_small, (rw, rh), interpolation=cv2.INTER_LINEAR)
-    return cv2.GaussianBlur(roi, (kernel_size, kernel_size), 0)
+    factor = max(1.0, sigma / 2.5)
+    small = cv2.resize(
+        roi,
+        (max(2, round(rw / factor)), max(2, round(rh / factor))),
+        interpolation=cv2.INTER_AREA,
+    )
+    blurred = cv2.GaussianBlur(small, (0, 0), sigma / factor)
+    return cv2.resize(blurred, (rw, rh), interpolation=cv2.INTER_LINEAR)
+
+
+def _pixelate(roi: np.ndarray, block: float) -> np.ndarray:
+    """Replace the region with a mosaic of roughly ``block`` px squares."""
+    rh, rw = roi.shape[:2]
+    small = cv2.resize(
+        roi, (max(1, round(rw / block)), max(1, round(rh / block))), interpolation=cv2.INTER_AREA
+    )
+    return cv2.resize(small, (rw, rh), interpolation=cv2.INTER_NEAREST)
 
 
 def _dedup_boxes_preserving_coverage(
@@ -121,7 +162,10 @@ def _cluster_head_boxes(
 
 
 class PrivacyAnonymizer:
-    """Applies privacy-preserving transformations to every detected person box."""
+    """Applies privacy-preserving transformations to every detected person box.
+
+    ``strength`` is the smallest blur kernel in pixels; larger people get a wider one.
+    """
 
     def __init__(
         self, mode: AnonymizeMode = "none", *, strength: int = 31, margin: float = 0.08
@@ -132,6 +176,8 @@ class PrivacyAnonymizer:
         self.mode: AnonymizeMode = mode
         # Ensure odd kernel size >= 9
         self.kernel_size = max(9, int(strength) | 1)
+        # The sigma OpenCV derives from that kernel size.
+        self.min_sigma = 0.3 * ((self.kernel_size - 1) * 0.5 - 1) + 0.8
         self.margin = float(margin)
 
     def apply(
@@ -177,12 +223,13 @@ class PrivacyAnonymizer:
 
         if self.mode == "face-blur":
             head_rects = [
-                (x1, y1, x2, min(h, y1 + max(8, int((y2 - y1) * 0.30))))
+                (x1, y1, x2, min(h, y1 + _head_height(x2 - x1, y2 - y1, cut_off=y2 >= h)))
                 for x1, y1, x2, y2 in rects
             ]
             for (ux1, uy1, ux2, uy2), members in _cluster_head_boxes(head_rects):
                 roi = out[uy1:uy2, ux1:ux2]
-                blurred = _fast_gaussian_blur(roi, self.kernel_size)
+                scale = _person_scale(ux2 - ux1, (uy2 - uy1) / _HEAD_HEIGHT)
+                blurred = _gaussian_blur(roi, max(self.min_sigma, _BLUR_PER_SCALE * scale))
                 mask = np.zeros((uy2 - uy1, ux2 - ux1), dtype=np.uint8)
                 for rx1, ry1, rx2, ry2 in members:
                     cv2.ellipse(
@@ -200,14 +247,13 @@ class PrivacyAnonymizer:
 
         for x1, y1, x2, y2 in _dedup_boxes_preserving_coverage(rects):
             roi = out[y1:y2, x1:x2]
+            scale = _person_scale(x2 - x1, y2 - y1)
             if self.mode == "blur":
-                out[y1:y2, x1:x2] = _fast_gaussian_blur(roi, self.kernel_size)
-            elif self.mode == "pixelate":
-                bw, bh = max(4, (x2 - x1) // 10), max(4, (y2 - y1) // 10)
-                small = cv2.resize(roi, (bw, bh), interpolation=cv2.INTER_LINEAR)
-                out[y1:y2, x1:x2] = cv2.resize(
-                    small, (x2 - x1, y2 - y1), interpolation=cv2.INTER_NEAREST
+                out[y1:y2, x1:x2] = _gaussian_blur(
+                    roi, max(self.min_sigma, _BLUR_PER_SCALE * scale)
                 )
+            elif self.mode == "pixelate":
+                out[y1:y2, x1:x2] = _pixelate(roi, max(_MIN_BLOCK_PX, _BLOCK_PER_SCALE * scale))
 
         return out
 

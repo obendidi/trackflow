@@ -16,6 +16,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from trackflow import privacy
 from trackflow.detector import _letterbox, _unletterbox, postprocess_detr_outputs
 from trackflow.lines import CountingLine, LineCounter
 from trackflow.nltrack import NonLinearTracker
@@ -344,3 +345,44 @@ def test_web_line_counter_and_exports_match_python(tmp_path: Path) -> None:
     js_mot_vals = [float(x) for x in js_exp["mot"].strip().split(",")]
     np.testing.assert_allclose(js_mot_vals, py_mot_vals, atol=1e-9)
     assert js_exp["csv"].startswith("frame_idx,timestamp_s,track_id,")
+
+
+@pytest.mark.skipif(node is None, reason="Node.js is not installed")
+def test_browser_privacy_masks_are_as_strong_as_python() -> None:
+    sizes = [(60, 170), (345, 1270), (1720, 1685), (4055, 1690)]
+    script = """
+    const m = await import(process.argv[1]);
+    const out = JSON.parse(process.argv[2]).map(([w, h]) => [
+      m.blurRadius(w, h), m.mosaicGrid(w, h).cols, m.headHeight(w, h, false), m.headHeight(w, h, true),
+    ]);
+    // A small box inside a close-up must not repaint it with a weaker blur.
+    const filters = [];
+    globalThis.CanvasRenderingContext2D = class {};
+    const ctx = new Proxy({}, {
+      get: (t, k) => k in t ? t[k] : () => {},
+      set: (t, k, v) => { t[k] = v; if (k === 'filter') filters.push(v); return true; },
+    });
+    const box = (xmin, ymin, xmax, ymax) => ({ box: { xmin, ymin, xmax, ymax } });
+    m.drawPrivacyBackdrop(ctx, {
+      mode: 'blur', latestFrame: {}, width: 2000, height: 1600,
+      tracks: [box(100, 100, 1900, 1600)], rawDets: [box(900, 400, 1000, 600)], coasting: [],
+    });
+    console.log(JSON.stringify({ out, filters }));
+    """
+    url = (ROOT / "web" / "privacy.js").as_uri()
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", script, url, json.dumps(sizes)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    data = json.loads(result.stdout)
+    for (w, h), (radius, cols, full, cut) in zip(sizes, data["out"], strict=True):
+        scale = privacy._person_scale(w, h)
+        assert radius == pytest.approx(max(16, privacy._BLUR_PER_SCALE * scale), abs=0.51)
+        block = max(privacy._MIN_BLOCK_PX, privacy._BLOCK_PER_SCALE * scale)
+        assert cols == pytest.approx(w / block, abs=0.51)
+        assert full == pytest.approx(privacy._head_height(w, h, cut_off=False), abs=1)
+        assert cut == pytest.approx(privacy._head_height(w, h, cut_off=True), abs=1)
+    radii = [int(f[5:-3]) for f in data["filters"]]
+    assert radii == sorted(radii) and radii[-1] > 100
