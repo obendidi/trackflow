@@ -4,6 +4,8 @@ Notable changes in each release. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [0.10.2] - 2026-12-28
+
 ### Added
 
 - MCP `query_line_counts`, `query_dwell` and `query_sql` return `coverage` for `run_id` queries on `--roll-seconds` runs too, so a count over data that `--max-segments` deleted no longer looks like a real zero.
@@ -291,7 +293,8 @@ First release of Trackflow, a rewrite of the 2017 Tracking-with-darkflow project
 
 - `trackflow run` crashes with an `AttributeError` from the progress bar. Use 0.1.1 or later.
 
-[Unreleased]: https://github.com/obendidi/trackflow/compare/v0.10.1...HEAD
+[Unreleased]: https://github.com/obendidi/trackflow/compare/v0.10.2...HEAD
+[0.10.2]: https://github.com/obendidi/trackflow/compare/v0.10.1...v0.10.2
 [0.10.1]: https://github.com/obendidi/trackflow/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/obendidi/trackflow/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/obendidi/trackflow/compare/v0.8.0...v0.9.0
