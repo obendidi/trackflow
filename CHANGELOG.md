@@ -4,6 +4,8 @@ Notable changes in each release. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-28
+
 ### Added
 
 - `trackflow run` and `trackflow multi` warn when a video file stops decoding more than 1 s before the duration it lists, which means it may be cut off or damaged. `summary.json` records it as `source_ended_early` (`sources_ended_early` per camera for `multi`), the HTML report shows it, and the MCP `list_runs` tool returns it. The run still finishes with exit code 0. Browser recordings that list no duration can't be checked, and damage in the middle of a file is not reported. An intact MKV or WebM whose audio runs longer than its video also gets the warning.
@@ -278,7 +280,8 @@ First release of Trackflow, a rewrite of the 2017 Tracking-with-darkflow project
 
 - `trackflow run` crashes with an `AttributeError` from the progress bar. Use 0.1.1 or later.
 
-[Unreleased]: https://github.com/obendidi/trackflow/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/obendidi/trackflow/compare/v0.10.1...HEAD
+[0.10.1]: https://github.com/obendidi/trackflow/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/obendidi/trackflow/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/obendidi/trackflow/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/obendidi/trackflow/compare/v0.7.0...v0.8.0
