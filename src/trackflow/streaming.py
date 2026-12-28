@@ -864,6 +864,9 @@ class RollingObservationWriter:
         # Earliest and latest ``wall_time_utc`` in each retained segment file, so readers of a
         # time window can skip the others.
         self._segment_times: dict[str, list[str]] = {}
+        # Latest ``wall_time_utc`` deleted by ``max_segments``, per kind of segment. Kinds roll
+        # only when they have rows, so each one's history reaches back to a different time.
+        self._deleted_through: dict[str, str] = {}
         self.total_rows_written = 0
         self.segments_rotated = 0
         self._closed = False
@@ -975,13 +978,17 @@ class RollingObservationWriter:
         )
         return True
 
-    def _collect_evictions(self, ring: deque[str]) -> list[Path]:
+    def _collect_evictions(self, ring: deque[str], kind: str) -> list[Path]:
         if self.max_segments is None:
             return []
         evicted: list[Path] = []
         while len(ring) > self.max_segments:
             rel = ring.popleft()
-            self._segment_times.pop(rel, None)
+            span = self._segment_times.pop(rel, None)
+            if span is not None:
+                latest = _wall_range([self._deleted_through.get(kind), span[1]])
+                assert latest is not None
+                self._deleted_through[kind] = latest[1]
             evicted.append(self.out_dir / rel)
         return evicted
 
@@ -1013,7 +1020,7 @@ class RollingObservationWriter:
                 writer.write_table(table)
             tmp_pq.replace(final_pq)
             self._close_segment_file(self._closed_tracks, f"segments/{final_pq.name}", rows)
-            to_unlink.extend(self._collect_evictions(self._closed_tracks))
+            to_unlink.extend(self._collect_evictions(self._closed_tracks, self.table_prefix))
             self.total_rows_written += len(rows)
 
         if self._events_buf:
@@ -1021,21 +1028,21 @@ class RollingObservationWriter:
             final_ev = self.segments_dir / f"events_{seq:06d}.jsonl"
             _atomic_write_text(final_ev, "".join(json.dumps(e) + "\n" for e in evs))
             self._close_segment_file(self._closed_events, f"segments/{final_ev.name}", evs)
-            to_unlink.extend(self._collect_evictions(self._closed_events))
+            to_unlink.extend(self._collect_evictions(self._closed_events, "events"))
 
         if self._aliases_buf:
             aliases, self._aliases_buf = self._aliases_buf, []
             final_al = self.segments_dir / f"id_aliases_{seq:06d}.jsonl"
             _atomic_write_text(final_al, "".join(json.dumps(a) + "\n" for a in aliases))
             self._close_segment_file(self._closed_aliases, f"segments/{final_al.name}", aliases)
-            to_unlink.extend(self._collect_evictions(self._closed_aliases))
+            to_unlink.extend(self._collect_evictions(self._closed_aliases, "id_aliases"))
 
         if self._cards_buf:
             cards, self._cards_buf = self._cards_buf, []
             final_cd = self.segments_dir / f"cards_{seq:06d}.jsonl"
             _atomic_write_text(final_cd, "".join(json.dumps(c) + "\n" for c in cards))
             self._closed_cards.append(f"segments/{final_cd.name}")
-            to_unlink.extend(self._collect_evictions(self._closed_cards))
+            to_unlink.extend(self._collect_evictions(self._closed_cards, "cards"))
 
         self.segments_rotated += 1
         self.closed_through_utc = self._complete_through
@@ -1077,6 +1084,7 @@ class RollingObservationWriter:
                 "cards": list(self._closed_cards),
             },
             "segment_times": dict(self._segment_times),
+            "deleted_through_utc": dict(self._deleted_through),
             **self._extra_manifest,
         }
         if health is not None:
