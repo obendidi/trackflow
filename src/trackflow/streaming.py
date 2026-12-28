@@ -869,6 +869,12 @@ class RollingObservationWriter:
         self._deleted_through: dict[str, str] = {}
         # ``[last frame before, first frame after]`` wall times of each stretch without frames.
         self._gaps: list[list[str]] = []
+        # The same per camera of a multi-camera run, plus each camera's newest frame (``None``
+        # until its first one). Empty for single-camera runs.
+        self._camera_last: dict[str, datetime | None] = dict.fromkeys(
+            self._extra_manifest.get("cameras", ())
+        )
+        self._camera_gaps: dict[str, list[list[str]]] = {cid: [] for cid in self._camera_last}
         self.total_rows_written = 0
         self.segments_rotated = 0
         self._closed = False
@@ -907,6 +913,20 @@ class RollingObservationWriter:
     def record_gap(self, after: datetime | None, before: datetime) -> None:
         """Record that no frame arrived between ``after`` (``None``: the run's start) and ``before``."""
         self._gaps.append([self._start_utc if after is None else _utc_iso(after), _utc_iso(before)])
+
+    def record_camera_frame(
+        self, camera_id: str, wall_time_utc: datetime, *, after_gap: bool = False
+    ) -> None:
+        """Record a frame of one camera of a multi-camera run, before appending its rows.
+
+        ``after_gap`` means the camera sent nothing between its previous frame and this one.
+        """
+        if after_gap:
+            last = self._camera_last[camera_id]
+            self._camera_gaps[camera_id].append(
+                [self._start_utc if last is None else _utc_iso(last), _utc_iso(wall_time_utc)]
+            )
+        self._camera_last[camera_id] = wall_time_utc
 
     def append_track(self, record: dict[str, Any]) -> bool:
         """Buffer one observation row; returns ``True`` if this call triggered a segment roll."""
@@ -1056,10 +1076,11 @@ class RollingObservationWriter:
                 datetime.fromisoformat(self._deleted_through[kind].replace("Z", "+00:00"))
                 for kind in (self.table_prefix, "events")
             )
-            self._gaps = [
-                g for g in self._gaps
-                if datetime.fromisoformat(g[1].replace("Z", "+00:00")) > kept_from
-            ]
+            for gaps in (self._gaps, *self._camera_gaps.values()):
+                gaps[:] = [
+                    g for g in gaps
+                    if datetime.fromisoformat(g[1].replace("Z", "+00:00")) > kept_from
+                ]
 
         self.segments_rotated += 1
         self.closed_through_utc = self._complete_through
@@ -1105,6 +1126,12 @@ class RollingObservationWriter:
             "gaps_utc": list(self._gaps),
             **self._extra_manifest,
         }
+        if self._camera_last:
+            payload["camera_gaps_utc"] = self._camera_gaps
+            payload["camera_last_frame_utc"] = {
+                cid: None if last is None else _utc_iso(last)
+                for cid, last in self._camera_last.items()
+            }
         if health is not None:
             payload["health"] = health
         if line_counts is not None:

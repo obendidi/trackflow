@@ -1381,6 +1381,11 @@ class MultiCameraPipeline:
             total_cam_obs = 0
             total_tick_dt_s = 0.0
             prev_tick_ts: float | None = None
+            prev_tick_wall: datetime | None = None
+            # When each live camera's last processed frame was captured, on the shared clock.
+            last_capture_s: dict[str, float] = defaultdict(float)
+            # As in single-camera runs, a live camera silent for longer than this was offline.
+            offline_after_s = max(2.0, 1.5 / fps) if fps else 2.0
             sync_wait_s = min(0.02, max(0.002, self.sync_tolerance_s * 0.5))
 
             while not stop.is_set():
@@ -1475,6 +1480,11 @@ class MultiCameraPipeline:
                 raw_tick_ts = min(item[1] for item in available.values())
                 tick_ts = raw_tick_ts if prev_tick_ts is None else max(prev_tick_ts, raw_tick_ts)
                 tick_wall = min(item[2] for item in available.values())
+                if prev_tick_wall is not None:
+                    # A camera with a time offset can deliver an older frame after a newer tick.
+                    # Rows must never fall before ``closed_through_utc``.
+                    tick_wall = max(tick_wall, prev_tick_wall)
+                prev_tick_wall = tick_wall
                 tick_dt = (
                     1.0 / (fps or 30.0)
                     if prev_tick_ts is None
@@ -1490,7 +1500,14 @@ class MultiCameraPipeline:
                     item = next_items.get(cam.id)
                     if item is None or item[1] > raw_tick_ts + self.sync_tolerance_s:
                         continue
-                    f_idx, _c_ts, _c_wt, frame_bgr, gen_id, epoch_reset = item
+                    f_idx, c_ts, _c_wt, frame_bgr, gen_id, epoch_reset = item
+                    if world_rolling is not None:
+                        after_gap = False
+                        if cam.id in supervisors and supervisors[cam.id].is_live:
+                            captured_s = c_ts - cam_offsets[cam.id]
+                            after_gap = captured_s - last_capture_s[cam.id] > offline_after_s
+                            last_capture_s[cam.id] = captured_s
+                        world_rolling.record_camera_frame(cam.id, tick_wall, after_gap=after_gap)
                     cam_frames_this_tick[cam.id] = frame_bgr
                     local_trk = trackers[cam.id]
                     if epoch_reset and hasattr(local_trk, "reset"):
@@ -1655,6 +1672,8 @@ class MultiCameraPipeline:
                     ]
                     for ev in world_counter.update(world_as_tracks, tick_ts):
                         ev_full = {"tick_idx": ticks, "timestamp_s": round(tick_ts, 3), **ev}
+                        if world_rolling is not None:
+                            ev_full["wall_time_utc"] = _utc_iso(tick_wall)
                         all_events.append(ev_full)
                         if world_rolling is not None:
                             world_rolling.append_event(ev_full)
@@ -1692,6 +1711,9 @@ class MultiCameraPipeline:
                         if len(cam_batch) >= 1024:
                             _flush_batches()
 
+                if world_rolling is not None and cam_rolling is not None:
+                    world_rolling.mark_complete(tick_wall)
+                    cam_rolling.mark_complete(tick_wall)
                 ticks += 1
                 if bounded_live and ticks % 60 == 0:
                     if world_counter is not None:

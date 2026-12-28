@@ -93,6 +93,7 @@ Each restart writes a new run folder, and track IDs start again at 1. To ask abo
 
 - The views hold the rows of every `--roll-seconds` run of that camera, cut to the window and to each run's `closed_through_utc`, with `run_id` and `camera_id` columns. A track is `(run_id, track_id)`: the same ID in two runs is two people.
 - `coverage` lists the parts of the window that some run recorded and still has. Outside it the camera sent no frames (offline, or down between restarts), or `--max-segments` has deleted the data, so counts there are unknown, not zero. Queries by `run_id` return it too, for `--roll-seconds` runs. Runs recorded by 0.10.1 and earlier don't note when the camera dropped out, so that time still shows as covered.
+- For a `trackflow multi` run, queried by `run_id`, `coverage` lists the times every camera was recording, and `coverage_by_camera` lists each camera's own. Where only some cameras were recording, counts may miss people that only the others could see. Multi-camera runs recorded by 0.10.1 and earlier return neither.
 - Runs recorded without `--roll-seconds`, or by Trackflow 0.9.0 and earlier (no camera id), are reachable by `run_id` only.
 
 Rows that post-processing filled in between detections have `observed = false`. Count observed rows for "how many people were visible at 14:03", and all rows for "who was present".

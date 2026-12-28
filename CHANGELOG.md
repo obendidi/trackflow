@@ -6,7 +6,9 @@ Notable changes in each release. The format follows [Keep a Changelog](https://k
 
 ### Added
 
-- MCP `query_line_counts`, `query_dwell` and `query_sql` return `coverage` for `run_id` queries on `--roll-seconds` runs too, so a count over data that `--max-segments` deleted no longer looks like a real zero. Multi-camera runs don't have it yet.
+- MCP `query_line_counts`, `query_dwell` and `query_sql` return `coverage` for `run_id` queries on `--roll-seconds` runs too, so a count over data that `--max-segments` deleted no longer looks like a real zero.
+- `trackflow multi` runs with rolling segments return `coverage` too: the times every camera was recording. `coverage_by_camera` lists each camera's own times, so you can tell which one was offline. Runs recorded by earlier versions return neither.
+- Line crossings in rolling `trackflow multi` runs carry `wall_time_utc`, so MCP `query_line_counts` can limit them to a clock-time window. It used to fail with an error. Their `manifest.json` now fills in `closed_through_utc`, which was always `null`.
 
 ### Fixed
 

@@ -100,6 +100,9 @@ _SCHEMA_NOTES = [
     "coverage lists the times recorded and still kept, within the UTC window if one is given. "
     "Outside it the camera sent no frames or --max-segments deleted the data, so counts are "
     "unknown, not zero. A run_id query without coverage reads a run that can't report it.",
+    "For a multi-camera run, coverage lists the times every camera was recording, and "
+    "coverage_by_camera lists each camera's own. Where only some cameras were recording, counts "
+    "may miss people that only the others could see.",
 ]
 
 
@@ -185,6 +188,49 @@ def _covered_spans(
     return [(a, b) for a, b in spans if a < b]
 
 
+def _camera_coverage(
+    run_dir: Path,
+    manifest: dict[str, Any],
+    kinds: tuple[str, ...],
+    start: datetime | None,
+    end: datetime | None,
+) -> dict[str, list[tuple[datetime, datetime]]]:
+    """Per camera of a multi-camera ``--roll-seconds`` run, what :func:`_covered_spans` returns."""
+    kinds = tuple("world_tracks" if kind == "tracks" else kind for kind in kinds)
+    deleted = dict(manifest["deleted_through_utc"])
+    closed = [manifest["closed_through_utc"]]
+    if "camera_tracks" in kinds:
+        # These segments roll on their own, with their own manifest.
+        path = run_dir / "camera_segments" / "manifest.json"
+        cam_manifest = json.loads(path.read_text(encoding="utf-8"))
+        deleted.update(cam_manifest["deleted_through_utc"])
+        closed.append(cam_manifest["closed_through_utc"])
+    out: dict[str, list[tuple[datetime, datetime]]] = {}
+    for camera_id, last_frame in manifest["camera_last_frame_utc"].items():
+        # A camera that is offline now, or never connected, is covered up to its last frame.
+        ends = [_parse_utc(t) for t in (*closed, last_frame)]
+        known = [t for t in ends if t is not None]
+        view = {
+            **manifest,
+            "deleted_through_utc": deleted,
+            "closed_through_utc": _iso_z(min(known)) if len(known) == len(ends) else None,
+            "gaps_utc": manifest["camera_gaps_utc"][camera_id],
+        }
+        out[camera_id] = _covered_spans(view, kinds, start, end)
+    return out
+
+
+def _intersect_spans(
+    cameras: list[list[tuple[datetime, datetime]]],
+) -> list[tuple[datetime, datetime]]:
+    """Times that lie in a span of every camera."""
+    common = cameras[0]
+    for spans in cameras[1:]:
+        pairs = [(max(a, c), min(b, d)) for a, b in common for c, d in spans]
+        common = [(lo, hi) for lo, hi in pairs if lo < hi]
+    return common
+
+
 def _merge_spans(spans: list[tuple[datetime, datetime]]) -> list[list[str]]:
     """Join overlapping spans into sorted ``[first, last]`` ISO pairs."""
     merged: list[list[datetime]] = []
@@ -238,12 +284,18 @@ class _Scope:
     # Parts of the window that some run recorded and still has, as [first, last] ISO pairs.
     # ``None`` for a single run without a watermark: one file holds all of it, or it can't tell.
     coverage: list[list[str]] | None = field(default_factory=list)
+    # For a multi-camera run, whose ``coverage`` is when every camera was recording.
+    coverage_by_camera: dict[str, list[list[str]]] | None = None
     closed_through_utc: str | None = None
 
     def describe(self) -> dict[str, Any]:
         if self.camera_id is None:
-            run = {"run_id": self.runs[0].run_id}
-            return run if self.coverage is None else {**run, "coverage": self.coverage}
+            run: dict[str, Any] = {"run_id": self.runs[0].run_id}
+            if self.coverage is not None:
+                run["coverage"] = self.coverage
+            if self.coverage_by_camera is not None:
+                run["coverage_by_camera"] = self.coverage_by_camera
+            return run
         return {
             "camera_id": self.camera_id,
             "min_wall_time_utc": _iso_z(self.start) if self.start else None,
@@ -418,12 +470,13 @@ class TrackflowQueryService:
         min_wall_time_utc: str | None,
         max_wall_time_utc: str | None,
         *,
-        kinds: tuple[str, ...] = ("tracks", "events"),
+        kinds: tuple[str, ...] = ("tracks", "events", "camera_tracks"),
     ) -> _Scope:
         """Resolve a query to one run, or to the ``--roll-seconds`` runs of a camera in a window.
 
         ``kinds`` are the segments the query reads. ``coverage`` leaves out times for which
-        ``--max-segments`` has deleted any of them.
+        ``--max-segments`` has deleted any of them. In a multi-camera run, "tracks" means its
+        ``world_tracks``.
         """
         if (run_id is None) == (camera_id is None):
             raise ValueError("Pass either run_id or camera_id.")
@@ -431,22 +484,27 @@ class TrackflowQueryService:
             run_dir = self._resolve_run_dir(run_id)
             _, manifest = self._read_run_meta(run_dir)
             coverage: list[list[str]] | None = None
-            # Multi-camera runs and Trackflow 0.8.0 keep no closed_through_utc.
-            if (
-                manifest is not None
-                and "closed_through_utc" in manifest
-                and manifest.get("mode", "single") == "single"
-            ):
+            by_camera: dict[str, list[list[str]]] | None = None
+            multi = manifest is not None and manifest.get("mode", "single") != "single"
+            # Trackflow 0.8.0, and 0.10.1 for multi-camera runs, did not record what this needs.
+            needs = "camera_last_frame_utc" if multi else "closed_through_utc"
+            if manifest is not None and needs in manifest:
                 bounds: list[datetime | None] = [None, None]
                 for i, bound in enumerate((min_wall_time_utc, max_wall_time_utc)):
                     # DuckDB reads these bounds and accepts more formats; then don't cut coverage.
                     if bound is not None:
                         with contextlib.suppress(ValueError):
                             bounds[i] = _parse_window_utc(bound, "")
-                coverage = _merge_spans(_covered_spans(manifest, kinds, *bounds))
+                if multi:
+                    spans_by_camera = _camera_coverage(run_dir, manifest, kinds, *bounds)
+                    by_camera = {cid: _merge_spans(s) for cid, s in spans_by_camera.items()}
+                    coverage = _merge_spans(_intersect_spans(list(spans_by_camera.values())))
+                else:
+                    coverage = _merge_spans(_covered_spans(manifest, kinds, *bounds))
             return _Scope(
                 [_RunRef(run_id, run_dir, self._run_camera_id(run_dir, manifest))],
                 coverage=coverage,
+                coverage_by_camera=by_camera,
             )
         assert camera_id is not None
         if min_wall_time_utc is None:
@@ -1493,7 +1551,8 @@ def create_mcp_server(
         Pass run_id for one run, or camera_id with min_wall_time_utc (and optionally
         max_wall_time_utc, default now) to cover every --roll-seconds run of that camera in the
         UTC window [min, max). coverage, returned for --roll-seconds runs, lists
-        the times recorded and still kept; outside it the time is unknown, not zero."""
+        the times recorded and still kept; outside it the time is unknown, not zero. For a
+        multi-camera run it lists when every camera was recording; coverage_by_camera has each."""
         return service.query_dwell(
             run_id,
             camera_id=camera_id,
@@ -1531,7 +1590,8 @@ def create_mcp_server(
         With camera_id and min_wall_time_utc (max defaults to now): crossings add up every
         --roll-seconds run of the camera in the window, even across restarts, and buckets start
         at min_wall_time_utc. coverage, returned for --roll-seconds runs, lists the times recorded
-        and still kept; outside it the count is unknown, not zero. Only data before closed_through_utc is
+        and still kept; outside it the count is unknown, not zero. For a multi-camera run it lists
+        when every camera was recording; coverage_by_camera has each. Only data before closed_through_utc is
         final: keep max_wall_time_utc at or below it and the same window returns the same counts
         until --max-segments deletes it, which shrinks coverage."""
         return service.query_line_counts(
