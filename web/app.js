@@ -372,6 +372,7 @@ async function detectFrame(det, captured) {
     mode: det.mode,
     threshold: Math.min(DETECT_THRESHOLD, tracker ? tracker.lowThresh : 0.15),
     allowedLabels: peopleOnlyChk.checked ? new Set(['person']) : null,
+    minBoxSize: placement ? Math.min(2 * placement.sx, 2 * placement.sy) : 2,
   });
   return placement ? unletterbox(dets, placement, canvas.width, canvas.height) : dets;
 }

@@ -1941,6 +1941,32 @@ def _postprocess_tracks_core(
     confs = arr[:, 6]
     stride = max(1, int(frame_stride))
 
+    # Enforce unique (frame_idx, track_id) contract on messy inputs by keeping the
+    # highest-confidence observation per pair while preserving original row provenance.
+    orig_row_map = np.arange(len(arr), dtype=np.int64)
+    if len(arr) > 1:
+        # Sort by (frame_idx, track_id, -confidence) with stable tie-break on original order.
+        dedup_order = np.lexsort((-confs, tids, frames))
+        f_d = frames[dedup_order]
+        t_d = tids[dedup_order]
+        is_first = np.empty(len(dedup_order), dtype=bool)
+        is_first[0] = True
+        is_first[1:] = (f_d[1:] != f_d[:-1]) | (t_d[1:] != t_d[:-1])
+        if not bool(is_first.all()):
+            keep_idx = np.sort(dedup_order[is_first])
+            orig_row_map = keep_idx
+            arr = arr[keep_idx]
+            frames = frames[keep_idx]
+            tids = tids[keep_idx]
+            boxes = arr[:, 2:6]
+            confs = arr[:, 6]
+            if embeddings is not None:
+                embeddings = embeddings[keep_idx]
+            if emb_valid is not None:
+                emb_valid = emb_valid[keep_idx]
+            if class_ids is not None:
+                class_ids = class_ids[keep_idx]
+
     num_frames = int(frames.max()) + 1
     if cmc_warps is not None:
         num_frames = max(num_frames, len(cmc_warps))
@@ -2124,7 +2150,7 @@ def _postprocess_tracks_core(
     for assigned_id, t in enumerate(tracklets, start=1):
         new_tid[t.row_indices] = assigned_id
     out[:, 1] = new_tid.astype(np.float64)
-    src_idx = np.arange(len(arr), dtype=np.int64)
+    src_idx = orig_row_map.copy()
 
     # Stage 3: Strictly gated short-gap CMC interpolation
     interp_rows = _gated_cmc_interpolate(

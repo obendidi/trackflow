@@ -976,3 +976,132 @@ def test_static_background_crowd_gate_validates_mode_and_isolates_classes() -> N
     kept_classes = {(r["track_id"], r["class_name"]) for r in res_on.records}
     assert any(cls == "backpack" for _, cls in kept_classes)
     assert res_on.suppressed_static_tracks == 5
+
+
+def test_postprocess_deduplicates_duplicate_frame_track_pairs() -> None:
+    recs = [
+        {
+            "frame_idx": 0,
+            "timestamp_s": 0.0,
+            "track_id": 1,
+            "class_id": 0,
+            "class_name": "person",
+            "confidence": 0.6,
+            "x1": 10.0,
+            "y1": 10.0,
+            "x2": 50.0,
+            "y2": 110.0,
+            "width": 40.0,
+            "height": 100.0,
+            "age": 1,
+            "hits": 1,
+            "recovered": False,
+            "query_score": None,
+            "query_match": True,
+            "world_x": None,
+            "world_y": None,
+            "zone": None,
+        },
+        {
+            "frame_idx": 0,
+            "timestamp_s": 0.0,
+            "track_id": 1,
+            "class_id": 0,
+            "class_name": "person",
+            "confidence": 0.92,
+            "x1": 12.0,
+            "y1": 12.0,
+            "x2": 52.0,
+            "y2": 112.0,
+            "width": 40.0,
+            "height": 100.0,
+            "age": 1,
+            "hits": 1,
+            "recovered": False,
+            "query_score": None,
+            "query_match": True,
+            "world_x": None,
+            "world_y": None,
+            "zone": None,
+        },
+    ]
+    res = postprocess_records(recs, fps=30.0)
+    assert len(res.records) == 1
+    assert res.records[0]["confidence"] == pytest.approx(0.92)
+    assert res.source_row_indices.tolist() == [1]
+
+
+def test_postprocess_split_swap_preserves_distinct_vlm_scores_and_thumbnails(
+    tmp_path: Path,
+) -> None:
+    from trackflow.reid import VlmEmbedder
+
+    class _ColorVlm(VlmEmbedder):
+        def __init__(self) -> None:
+            self.backend, self.precision = "clip", "int8"
+            self._vision_sess = self._text_sess = self._tokenizer = object()  # type: ignore[assignment]
+            self._text_cache = {}
+
+        def encode_image(self, crop_bgr):
+            if crop_bgr is None or crop_bgr.size == 0:
+                return None
+            b, g, r = crop_bgr.mean(axis=(0, 1))
+            v = np.array([r, g, b], dtype=np.float32)
+            return v / max(float(np.linalg.norm(v)), 1e-6)
+
+        def encode_text(self, query: str):
+            return np.array([1.0, 0.0, 0.0], dtype=np.float32)
+
+    class _SwapTracker:
+        track_buffer = 30
+
+        def __init__(self) -> None:
+            self.f = 0
+            self.last_events: list[dict] = []
+
+        def update(self, dets, frame_bgr=None):
+            f = self.f
+            self.f += 1
+            rx, bx = float(20 + f * 8), float(340 - f * 8)
+            if f < 20:
+                return [
+                    Track(1, (rx, 40, rx + 40, 160), 0.90, 0, "person"),
+                    Track(2, (bx, 40, bx + 40, 160), 0.90, 0, "person"),
+                ]
+            return [
+                Track(1, (bx, 40, bx + 40, 160), 0.95, 0, "person"),
+                Track(2, (rx, 40, rx + 40, 160), 0.92, 0, "person"),
+            ]
+
+    class _NoopDet:
+        def detect(self, frame_bgr):
+            return []
+
+    seq = tmp_path / "swap_seq"
+    seq.mkdir()
+    for f in range(40):
+        img = np.zeros((200, 420, 3), dtype=np.uint8)
+        rx, bx = int(20 + f * 8), int(340 - f * 8)
+        img[40:160, rx : rx + 40] = (10, 10, 230)
+        img[40:160, bx : bx + 40] = (230, 10, 10)
+        cv2.imwrite(str(seq / f"{f:04d}.png"), img)
+
+    out_dir = tmp_path / "swap_out"
+    pipe = TrackflowPipeline(
+        detector=_NoopDet(),
+        tracker_factory=_SwapTracker,
+        vlm_embedder=_ColorVlm(),
+        query="person in red",
+        query_threshold=0.70,
+        postprocess=True,
+    )
+    summary = pipe.run(seq, output_dir=out_dir, fps=10.0, save_video=False, exports=["jsonl"])
+    cards = {
+        c["track_id"]: c
+        for c in json.loads(Path(summary.output_files["track_cards"]).read_text())["cards"]
+    }
+    assert cards[1]["query_match"] is True and cards[1]["query_score"] > 0.8
+    assert cards[2]["query_match"] is False and cards[2]["query_score"] < 0.2
+    assert cards[1]["thumbnail"] != cards[2]["thumbnail"]
+    assert (out_dir / cards[1]["thumbnail"]).is_file()
+    assert (out_dir / cards[2]["thumbnail"]).is_file()

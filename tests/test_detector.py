@@ -326,3 +326,42 @@ def test_cuda_and_tensorrt_provider_options_and_actionable_errors(
         detector_module.select_providers("cuda")
     with pytest.raises(ValueError, match="trackflow-python-tensorrt"):
         detector_module.select_providers("tensorrt")
+
+
+def test_letterboxed_4k_preserves_small_valid_detections() -> None:
+    from trackflow import OnnxDetrDetector
+
+    class Session:
+        def run(self, names, inputs):
+            # 6x18 px box in 4K (3840x2160) is only 1x3 px on the 640x640 letterbox canvas,
+            # so min_box_size must scale with the letterbox factor before unletterboxing.
+            logits = np.array([[[5.0]]], dtype=np.float32)
+            boxes = np.array([[[0.5, 0.5, 6.0 / 3840.0, 18.0 / 3840.0]]], dtype=np.float32)
+            return logits, boxes
+
+    det = OnnxDetrDetector.__new__(OnnxDetrDetector)
+    det.deployed, det.letterbox, det.softmax = False, True, False
+    det.do_rescale, det.do_normalize = True, False
+    det.input_hw, det.input_dtype = (640, 640), np.float32
+    det.input_name, det.raw_outputs = "pixel_values", ["logits", "pred_boxes"]
+    det.id2label, det.allowed_classes, det.threshold = {0: "person"}, None, 0.2
+    det.session = Session()
+
+    dets = det.detect(np.zeros((2160, 3840, 3), dtype=np.uint8))
+    assert len(dets) == 1
+    assert dets[0].width == pytest.approx(6.0, abs=0.1)
+    assert dets[0].height == pytest.approx(18.0, abs=0.1)
+
+
+def test_postprocess_detr_saturation_argmax_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    logits = np.array([[[65.0, 80.0, -5.0]]], dtype=np.float32)
+    boxes = np.array([[[0.5, 0.5, 0.2, 0.4]]], dtype=np.float32)
+    id2label = {0: "person", 1: "bicycle", 2: "car"}
+
+    monkeypatch.delenv("TRACKFLOW_BACKEND", raising=False)
+    rs = postprocess_detr_outputs(logits, boxes, (480, 640), id2label, threshold=0.45)
+    monkeypatch.setenv("TRACKFLOW_BACKEND", "python")
+    py = postprocess_detr_outputs(logits, boxes, (480, 640), id2label, threshold=0.45)
+    assert len(rs) == len(py) == 1
+    assert rs[0].class_id == py[0].class_id == 1
+

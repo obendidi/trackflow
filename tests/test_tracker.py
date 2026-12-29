@@ -289,3 +289,59 @@ def test_xywh_kalman_camera_warp_matches_matrix_form_and_ocsort_direction() -> N
 
     assert np.allclose(_direction((0, 0, 10, 10), (3, 4, 13, 14)), [0.8, 0.6], atol=1e-6)
     assert np.allclose(_direction((5, 5, 15, 15), (5, 5, 15, 15)), [0.0, 0.0], atol=1e-6)
+
+
+def test_bytetrack_and_botsort_duplicate_removal_preserves_matched_confirmed_track() -> None:
+    def emb_det(x1: float, emb: list[float]) -> Detection:
+        return Detection(
+            bbox=(x1, 20.0, x1 + 50.0, 140.0),
+            confidence=0.9,
+            class_id=0,
+            class_name="person",
+            embedding=np.array(emb, dtype=np.float32),
+        )
+
+    # BoT-SORT: Track 1 (older, lost at x=10) must not delete actively matched confirmed Track 2.
+    bot = BotSortTracker(track_high_thresh=0.5, new_track_thresh=0.55, use_cmc=False)
+    assert [t.track_id for t in bot.update([emb_det(10, [1.0, 0.0])])] == [1]
+    bot.update([emb_det(10, [1.0, 0.0]), emb_det(80, [0.0, 1.0])])
+    assert [t.track_id for t in bot.update([emb_det(10, [1.0, 0.0]), emb_det(70, [0.0, 1.0])])] == [
+        1,
+        2,
+    ]
+    for x in (50, 30, 11, 11):
+        assert [t.track_id for t in bot.update([emb_det(x, [0.0, 1.0])])] == [2]
+
+    # ByteTrack: lost older Track 1 coasting onto matched confirmed Track 2 must not delete Track 2.
+    bt = ByteTracker(track_high_thresh=0.5, new_track_thresh=0.55)
+    bt.update([_det(100, 100, 150, 200)])
+    bt.update([_det(110, 100, 160, 200)])
+    bt.update([_det(120, 100, 170, 200), _det(140, 100, 190, 200)])
+    assert [t.track_id for t in bt.update([_det(130, 100, 180, 200), _det(140, 100, 190, 200)])] == [
+        1,
+        2,
+    ]
+    assert [t.track_id for t in bt.update([_det(140, 100, 190, 200, 0.95)])] == [2]
+    assert [t.track_id for t in bt.update([_det(140, 100, 190, 200, 0.95)])] == [2]
+
+
+def test_cmc_resets_after_intermittent_none_frame_across_all_cmc_trackers() -> None:
+    import cv2
+
+    rng = np.random.default_rng(7)
+    canvas = rng.integers(0, 255, size=(320, 480, 3), dtype=np.uint8)
+    for y in range(20, 300, 24):
+        for x in range(20, 460, 24):
+            cv2.rectangle(canvas, (x, y), (x + 8, y + 8), (255, 255, 255), -1)
+
+    def crop(shift: int) -> np.ndarray:
+        return canvas[40:280, 100 - shift : 420 - shift].copy()
+
+    for name in ("botsort", "boosttrack", "ocsort", "nltrack"):
+        tr = create_tracker(name, track_high_thresh=0.5, new_track_thresh=0.55, use_cmc=True)
+        tr.update([_det(120, 60, 155, 160)], frame_bgr=crop(0))
+        tr.update([_det(138, 60, 173, 160)], frame_bgr=None)
+        out = tr.update([_det(156, 60, 191, 160)], frame_bgr=crop(36))
+        assert tr.last_cmc_warp is None, name  # type: ignore[attr-defined]
+        assert [t.track_id for t in out] == [1], name
+

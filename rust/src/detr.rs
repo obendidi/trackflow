@@ -51,7 +51,7 @@ struct KeptDet {
 }
 
 #[pyfunction]
-#[pyo3(signature = (logits, pred_boxes, orig_hw, id2label, threshold = 0.45, allowed_classes = None, max_detections = 300, nms_iou = 0.65, softmax = false))]
+#[pyo3(signature = (logits, pred_boxes, orig_hw, id2label, threshold = 0.45, allowed_classes = None, max_detections = 300, nms_iou = 0.65, softmax = false, min_box_size = 2.0))]
 pub fn postprocess_detr_outputs<'py>(
     py: Python<'py>,
     logits: &Bound<'py, PyAny>,
@@ -63,6 +63,7 @@ pub fn postprocess_detr_outputs<'py>(
     max_detections: i64,
     nms_iou: f64,
     softmax: bool,
+    min_box_size: f64,
 ) -> PyResult<Bound<'py, PyList>> {
     let cache = get_cache(py)?;
     let lg_arr = borrow_float_array(py, logits, cache)?;
@@ -164,16 +165,16 @@ pub fn postprocess_detr_outputs<'py>(
                             has_nan = true;
                             break;
                         }
-                        let v = raw_v.clamp(-60.0_f32, 60.0_f32);
-                        if v > best_v {
-                            best_v = v;
+                        if raw_v > best_v {
+                            best_v = raw_v;
                             best_j = j;
                         }
                     }
                     if has_nan {
                         continue;
                     }
-                    let score = (1.0_f32 / (1.0_f32 + (-best_v).exp())) as f64;
+                    let clamped = best_v.clamp(-60.0_f32, 60.0_f32);
+                    let score = (1.0_f32 / (1.0_f32 + (-clamped).exp())) as f64;
                     if score >= threshold {
                         cands.push(Cand {
                             score,
@@ -235,16 +236,16 @@ pub fn postprocess_detr_outputs<'py>(
                             has_nan = true;
                             break;
                         }
-                        let v = raw_v.clamp(-60.0_f64, 60.0_f64);
-                        if v > best_v {
-                            best_v = v;
+                        if raw_v > best_v {
+                            best_v = raw_v;
                             best_j = j;
                         }
                     }
                     if has_nan {
                         continue;
                     }
-                    let score = 1.0_f64 / (1.0_f64 + (-best_v).exp());
+                    let clamped = best_v.clamp(-60.0_f64, 60.0_f64);
+                    let score = 1.0_f64 / (1.0_f64 + (-clamped).exp());
                     if score >= threshold {
                         cands.push(Cand {
                             score,
@@ -318,7 +319,7 @@ pub fn postprocess_detr_outputs<'py>(
         let x2 = np_clip(rx2, 0.0, orig_w);
         let y2 = np_clip(ry2, 0.0, orig_h);
 
-        if x2 - x1 < 2.0 || y2 - y1 < 2.0 {
+        if x2 - x1 < min_box_size || y2 - y1 < min_box_size {
             continue;
         }
 

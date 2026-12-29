@@ -326,22 +326,28 @@ class BoostTracker(_SortStyleTracker):
         if self._native is not None:
             self.last_cmc_warp = None
             warp: np.ndarray | None = None
-            if self._cmc is not None and frame_bgr is not None:
-                warp = self._cmc.estimate(frame_bgr, _boxes(detections))
-                self.last_cmc_warp = warp
+            if self._cmc is not None:
+                if frame_bgr is None:
+                    self._cmc = SparseOpticalFlowCMC()
+                else:
+                    warp = self._cmc.estimate(frame_bgr, _boxes(detections))
+                    self.last_cmc_warp = warp
             outputs, events = self._native.update(detections, self.iou_buffer, warp)
             self.last_events = events
             return outputs
         self._frame_id += 1
         events: list[dict[str, Any]] = []
         self.last_cmc_warp = None
-        if self._cmc is not None and frame_bgr is not None:
-            # Estimate on every frame (even with no tracks) so the reference frame never goes stale.
-            warp = self._cmc.estimate(frame_bgr, _boxes(detections))
-            self.last_cmc_warp = warp
-            if warp is not None:
-                for tr in self._tracks:
-                    tr.motion.apply_camera_warp(warp)
+        if self._cmc is not None:
+            if frame_bgr is None:
+                self._cmc = SparseOpticalFlowCMC()
+            else:
+                # Estimate on every frame (even with no tracks) so the reference frame never goes stale.
+                warp = self._cmc.estimate(frame_bgr, _boxes(detections))
+                self.last_cmc_warp = warp
+                if warp is not None:
+                    for tr in self._tracks:
+                        tr.motion.apply_camera_warp(warp)
         self._predict()
         confirmed = [t for t in self._tracks if t.track_id > 0]
         unconfirmed = [t for t in self._tracks if t.track_id == 0]

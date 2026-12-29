@@ -515,6 +515,7 @@ class TrackCardIndex:
         self.cards: dict[int, TrackCard] = {}
         self._vlm_sum: dict[int, np.ndarray] = {}  # sum of a card's sampled crop embeddings
         self._vlm_emb: dict[int, np.ndarray] = {}  # its normalized mean
+        self._vlm_samples: dict[tuple[int, int], np.ndarray] = {}  # (frame_idx, card_id) -> vemb
         self._next_embed_s: dict[int, float] = {}
         self._reid_sum: dict[int, np.ndarray] = {}
         self._alias: dict[int, int] = {}  # raw tracker ID -> canonical card ID
@@ -596,6 +597,7 @@ class TrackCardIndex:
         self._decided.add(src_id)
         if src_cid == dst_cid:
             return
+        self._alias[src_cid] = dst_cid
         if src_cid in self.cards and dst_cid in self.cards:
             self._fold_card(src_cid, dst_cid)
 
@@ -709,6 +711,7 @@ class TrackCardIndex:
             if self.vlm is not None and crop is not None and (due is None or timestamp_s >= due):
                 vemb = self.vlm.encode_image(crop)
                 if vemb is not None:
+                    self._vlm_samples[(frame_idx, cid)] = vemb
                     self._vlm_sum[cid] = self._vlm_sum.get(cid, 0.0) + vemb
                     self._vlm_emb[cid] = _l2_normalize(self._vlm_sum[cid])
                     card.embedding = [round(float(x), 5) for x in self._vlm_emb[cid].tolist()]
@@ -776,6 +779,9 @@ class TrackCardIndex:
             self._vlm_emb.pop(cid, None)
             self._next_embed_s.pop(cid, None)
             self._reid_sum.pop(cid, None)
+        if evict_ids and self._vlm_samples:
+            for key in [k for k in self._vlm_samples if k[1] in evict_ids]:
+                self._vlm_samples.pop(key, None)
 
         # Clean auxiliary raw-track maps for stale or evicted IDs so nothing grows unboundedly.
         stale_raw = {
@@ -813,10 +819,23 @@ class TrackCardIndex:
         dts = frame_dts or {}
         old_cards = self.cards
         old_vlm_sum = self._vlm_sum
+        old_vlm_samples = self._vlm_samples
 
         by_tid: dict[int, list[tuple[dict[str, Any], int]]] = {}
         for rec, src_i in zip(records, source_row_indices.tolist(), strict=True):
             by_tid.setdefault(int(rec["track_id"]), []).append((rec, int(src_i)))
+
+        # Track how many finalized tracks each Pass-1 card ID contributed to, so split raw tracks
+        # never leak thumbnails or mixed VLM embeddings across their two halves.
+        raw_usage_count: dict[int, int] = {}
+        for items in by_tid.values():
+            rids_in_tid = {raw_track_ids[src_i] for _, src_i in items if src_i >= 0}
+            for rid in rids_in_tid:
+                raw_usage_count[rid] = raw_usage_count.get(rid, 0) + 1
+
+        samples_by_raw: dict[int, list[tuple[int, np.ndarray]]] = {}
+        for (f_s, rid_s), vec in old_vlm_samples.items():
+            samples_by_raw.setdefault(rid_s, []).append((f_s, vec))
 
         new_cards: dict[int, TrackCard] = {}
         new_vlm_sum: dict[int, np.ndarray] = {}
@@ -829,12 +848,17 @@ class TrackCardIndex:
             best_src_raw: int | None = None
             contrib_raw_ids: list[int] = []
             seen_raw: set[int] = set()
+            obs_pairs: set[tuple[int, int]] = set()
+            obs_frames_by_raw: dict[int, list[int]] = {}
             zones_visited: list[str] = []
             dwell_seconds: dict[str, float] = {}
 
             for rec, src_i in items:
                 if src_i >= 0:
                     raw_id = raw_track_ids[src_i]
+                    f_i = int(rec["frame_idx"])
+                    obs_pairs.add((f_i, raw_id))
+                    obs_frames_by_raw.setdefault(raw_id, []).append(f_i)
                     if raw_id not in seen_raw:
                         seen_raw.add(raw_id)
                         contrib_raw_ids.append(raw_id)
@@ -856,25 +880,54 @@ class TrackCardIndex:
                         int(rec["frame_idx"]), 0.0
                     )
 
-            # Pick thumbnail from the highest-confidence contributing raw card (only if unanonymized)
+            # Pick thumbnail from the highest-confidence contributing raw card whose peak frame
+            # belongs to this track (or was never split across multiple tracks).
             thumb: str | None = None
             if self.crops_dir is not None:
                 best_thumb_conf = -1.0
                 for rid in contrib_raw_ids:
                     oc = old_cards.get(rid)
-                    if (
-                        oc is not None
-                        and oc.thumbnail_relpath
-                        and oc.best_confidence > best_thumb_conf
-                    ):
+                    if oc is None or not oc.thumbnail_relpath:
+                        continue
+                    if raw_usage_count.get(rid, 1) > 1 and (oc.best_frame, rid) not in obs_pairs:
+                        continue
+                    if oc.best_confidence > best_thumb_conf:
                         best_thumb_conf = oc.best_confidence
                         thumb = oc.thumbnail_relpath
 
-            # Aggregate VLM sums from contributing raw cards
+            # Aggregate VLM embeddings strictly from this track's own observations when per-frame
+            # samples exist, preventing cross-contamination after split swaps.
             v_sum: np.ndarray | None = None
-            for rid in contrib_raw_ids:
-                if rid in old_vlm_sum:
-                    v_sum = old_vlm_sum[rid].copy() if v_sum is None else v_sum + old_vlm_sum[rid]
+            for f_i, rid in sorted(obs_pairs):
+                s_vec = old_vlm_samples.get((f_i, rid))
+                if s_vec is not None:
+                    v_sum = s_vec.copy() if v_sum is None else v_sum + s_vec
+            if v_sum is None:
+                for rid in contrib_raw_ids:
+                    if raw_usage_count.get(rid, 1) == 1 and rid in old_vlm_sum:
+                        v_sum = (
+                            old_vlm_sum[rid].copy() if v_sum is None else v_sum + old_vlm_sum[rid]
+                        )
+            if v_sum is None:
+                best_dist: int | None = None
+                nearest_vec: np.ndarray | None = None
+                for rid, f_list in obs_frames_by_raw.items():
+                    mid_f = f_list[len(f_list) // 2]
+                    for f_s, s_vec in samples_by_raw.get(rid, ()):
+                        d = abs(f_s - mid_f)
+                        if best_dist is None or d < best_dist:
+                            best_dist = d
+                            nearest_vec = s_vec
+                if nearest_vec is not None:
+                    v_sum = nearest_vec.copy()
+                else:
+                    for rid in contrib_raw_ids:
+                        if rid in old_vlm_sum:
+                            v_sum = (
+                                old_vlm_sum[rid].copy()
+                                if v_sum is None
+                                else v_sum + old_vlm_sum[rid]
+                            )
 
             emb_list: list[float] | None = None
             q_score: float | None = None

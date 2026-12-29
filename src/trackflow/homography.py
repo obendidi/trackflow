@@ -283,14 +283,15 @@ class FloorplanHomography:
                 return zone.name
         return None
 
-    def observe(
+    def record(
         self,
         track_id: int,
-        foot_xy: tuple[float, float],
+        world_xy: tuple[float, float],
+        zone: str | None,
         dt_s: float = 0.0,
-    ) -> tuple[tuple[float, float], str | None]:
-        """Project a track observation, accumulate heatmap & dwell metrics, and return (world_xy, zone)."""
-        wx, wy = self.project(foot_xy)
+    ) -> None:
+        """Accumulate a projected track point into trajectories, heatmap, and dwell totals."""
+        wx, wy = world_xy
         traj = self._trajectories.get(track_id)
         if traj is None:
             traj = deque(maxlen=self.max_trajectory_points)
@@ -318,12 +319,36 @@ class FloorplanHomography:
         )
         self._heatmap[gy, gx] += 1.0
 
-        zone = self.locate_zone((wx, wy))
         if zone is not None:
             self.zone_dwell_totals_s[zone] = self.zone_dwell_totals_s.get(zone, 0.0) + max(
                 0.0, dt_s
             )
-        return (wx, wy), zone
+
+    def relabel_track(self, src_track_id: int, dst_track_id: int) -> None:
+        """Fold previously recorded trajectory points from ``src_track_id`` into ``dst_track_id``."""
+        if src_track_id == dst_track_id:
+            return
+        pts = self._trajectories.pop(src_track_id, None)
+        if pts:
+            traj = self._trajectories.get(dst_track_id)
+            if traj is None:
+                traj = deque(maxlen=self.max_trajectory_points)
+                self._trajectories[dst_track_id] = traj
+            else:
+                self._trajectories.move_to_end(dst_track_id)
+            traj.extend(pts)
+
+    def observe(
+        self,
+        track_id: int,
+        foot_xy: tuple[float, float],
+        dt_s: float = 0.0,
+    ) -> tuple[tuple[float, float], str | None]:
+        """Project a track observation, accumulate heatmap & dwell metrics, and return (world_xy, zone)."""
+        world_xy = self.project(foot_xy)
+        zone = self.locate_zone(world_xy)
+        self.record(track_id, world_xy, zone, dt_s=dt_s)
+        return world_xy, zone
 
     def render_floorplan(
         self, out_path: str | Path, canvas_size: tuple[int, int] = (800, 600)

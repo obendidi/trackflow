@@ -203,12 +203,10 @@ class PrivacyAnonymizer:
         h, w = out.shape[:2]
 
         rects: list[tuple[int, int, int, int]] = []
-        for box in (
-            *(t.bbox for t in tracks),
-            *(t.bbox for t in coasting),
-            *(d.bbox for d in detections),
-        ):
-            bx1, by1, bx2, by2 = box
+        for item in (*tracks, *coasting, *detections):
+            if item.class_name.strip().lower() != "person":
+                continue
+            bx1, by1, bx2, by2 = item.bbox
             mx, my = (bx2 - bx1) * self.margin, (by2 - by1) * self.margin
             x1 = max(0, min(w - 1, int(round(bx1 - mx))))
             y1 = max(0, min(h - 1, int(round(by1 - my))))

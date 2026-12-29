@@ -293,13 +293,15 @@ impl ByteBotCore {
                     let mut cval = iou_dist;
                     if use_emb && iou_dist <= self.proximity_thresh {
                         if let (Some(te), Some(Some(de))) = (temb, d_unit.get(hi)) {
-                            let mut dot = 0.0;
-                            for k in 0..emb_dim {
-                                dot += unsafe { *te.get_unchecked(k) * *de.get_unchecked(k) };
-                            }
-                            let ed = (0.5 * (1.0 - dot)).clamp(0.0, 1.0);
-                            if ed <= self.appearance_thresh && ed < cval {
-                                cval = ed;
+                            if te.len() == emb_dim {
+                                let mut dot = 0.0;
+                                for k in 0..emb_dim {
+                                    dot += unsafe { *te.get_unchecked(k) * *de.get_unchecked(k) };
+                                }
+                                let ed = (0.5 * (1.0 - dot)).clamp(0.0, 1.0);
+                                if ed <= self.appearance_thresh && ed < cval {
+                                    cval = ed;
+                                }
                             }
                         }
                     }
@@ -425,13 +427,15 @@ impl ByteBotCore {
                     let mut cval = iou_dist;
                     if use_emb && iou_dist <= self.proximity_thresh {
                         if let (Some(te), Some(Some(de))) = (temb, d_unit.get(hi)) {
-                            let mut dot = 0.0;
-                            for k in 0..emb_dim {
-                                dot += unsafe { *te.get_unchecked(k) * *de.get_unchecked(k) };
-                            }
-                            let ed = (0.5 * (1.0 - dot)).clamp(0.0, 1.0);
-                            if ed <= self.appearance_thresh && ed < cval {
-                                cval = ed;
+                            if te.len() == emb_dim {
+                                let mut dot = 0.0;
+                                for k in 0..emb_dim {
+                                    dot += unsafe { *te.get_unchecked(k) * *de.get_unchecked(k) };
+                                }
+                                let ed = (0.5 * (1.0 - dot)).clamp(0.0, 1.0);
+                                if ed <= self.appearance_thresh && ed < cval {
+                                    cval = ed;
+                                }
                             }
                         }
                     }
@@ -557,8 +561,9 @@ impl ByteBotCore {
                     continue;
                 }
                 if box_iou(&bi, &self.tracks[j].kf.bbox()) > self.duplicate_iou {
-                    if (self.frame_id - self.tracks[i].start_frame)
-                        > (self.frame_id - self.tracks[j].start_frame)
+                    if self.tracks[i].is_activated
+                        || (self.frame_id - self.tracks[i].start_frame)
+                            > (self.frame_id - self.tracks[j].start_frame)
                     {
                         drop[j] = true;
                     } else {

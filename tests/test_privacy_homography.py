@@ -249,3 +249,74 @@ def test_floorplan_homography_projection_dwell_and_render(tmp_path: Path) -> Non
 
     png_path = hom.render_floorplan(tmp_path / "floorplan.png")
     assert png_path.is_file() and png_path.stat().st_size > 1000
+
+
+def test_privacy_masks_only_person_boxes_and_leaves_other_classes_untouched() -> None:
+    rng = np.random.default_rng(11)
+    frame = rng.integers(0, 255, size=(240, 320, 3), dtype=np.uint8)
+    car_tr = Track(1, (20.0, 40.0, 140.0, 160.0), 0.95, 2, "car")
+    car_det = Detection((20.0, 40.0, 140.0, 160.0), 0.95, 2, "car")
+    person_det = Detection((200.0, 40.0, 260.0, 200.0), 0.90, 0, "person")
+
+    for mode in ("blur", "pixelate", "face-blur"):
+        out = PrivacyAnonymizer(mode=mode).apply(  # type: ignore[arg-type]
+            frame, [car_tr], detections=[car_det, person_det]
+        )
+        # Car pixels must remain completely untouched while person pixels are masked.
+        assert np.array_equal(out[40:160, 20:140], frame[40:160, 20:140]), mode
+        assert not np.array_equal(out[45:85, 210:250], frame[45:85, 210:250]), mode
+
+
+def test_reid_merge_updates_floorplan_trajectory_to_canonical_id(tmp_path: Path) -> None:
+    import cv2
+
+    from trackflow.pipeline import TrackflowPipeline
+
+    seq = tmp_path / "seq"
+    seq.mkdir()
+    for i in range(25):
+        cv2.imwrite(str(seq / f"{i:04d}.png"), np.full((200, 300, 3), (10, 10, 230), np.uint8))
+
+    class _Returning:
+        track_buffer = 3
+
+        def __init__(self) -> None:
+            self.f = 0
+
+        def update(self, detections, frame_bgr=None):
+            f = self.f
+            self.f += 1
+            if 5 <= f < 14:
+                return []
+            return [Track(1 if f < 5 else 2, (50 + f * 3, 40, 110 + f * 3, 160), 0.9, 0, "person")]
+
+    class _NoopDet:
+        def detect(self, frame_bgr):
+            return []
+
+    hom = FloorplanHomography(
+        image_points=[(0, 0), (300, 0), (300, 200), (0, 200)],
+        world_points=[(0, 0), (10, 0), (10, 10), (0, 10)],
+        width_m=10.0,
+        height_m=10.0,
+    )
+    captured: list[FloorplanHomography] = []
+    orig_fresh = hom.fresh
+
+    def _spy_fresh() -> FloorplanHomography:
+        fp = orig_fresh()
+        captured.append(fp)
+        return fp
+
+    hom.fresh = _spy_fresh  # type: ignore[method-assign]
+    pipe = TrackflowPipeline(
+        detector=_NoopDet(),
+        tracker_factory=_Returning,
+        reid="color",
+        reid_merge=True,
+        homography=hom,
+    )
+    summary = pipe.run(seq, output_dir=tmp_path / "out", save_video=False, exports=["jsonl"])
+    assert summary.reid_merges == 1
+    assert sorted(captured[0]._trajectories.keys()) == [1]
+

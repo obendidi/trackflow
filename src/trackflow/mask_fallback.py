@@ -287,13 +287,14 @@ class MaskFallbackResolver:
 
         # Bounded per-frame RAM buffers keyed by frame_idx (pruned every step)
         self._frames_rgb: dict[int, np.ndarray] = {}
-        self._raw_tracks_by_f: dict[int, list[tuple[int, BBox, float]]] = {}
+        self._raw_tracks_by_f: dict[int, list[tuple[int, BBox, float, int]]] = {}
         self._frame_wh: tuple[int, int] = (0, 0)
         self._seen_frame_order: list[int] = []
 
         # Online track lifecycle metadata (keyed by raw box-tracker track_id; stale keys pruned)
         self._track_age: dict[int, int] = defaultdict(int)
         self._track_max_conf: dict[int, float] = defaultdict(float)
+        self._track_class: dict[int, int] = {}
         self._track_last_step: dict[int, int] = {}
         self._last_clean: dict[int, tuple[int, BBox]] = {}
         self._last_seen: dict[int, tuple[int, BBox]] = {}
@@ -368,15 +369,18 @@ class MaskFallbackResolver:
 
         exit_frames = window_frames[-2:]
         alive_exit: dict[int, BBox] = {}
+        win_cls = win.get("class_id")
         for ef in exit_frames:
-            for tid, bbox, _ in self._raw_tracks_by_f.get(ef, ()):
-                alive_exit[tid] = bbox
+            for tid, bbox, _, cls_id in self._raw_tracks_by_f.get(ef, ()):
+                if win_cls is None or cls_id == win_cls:
+                    alive_exit[tid] = bbox
 
         before_tids: set[int] = set()
         for f in self._seen_frame_order:
             if f <= start_f:
-                for tid, _, _ in self._raw_tracks_by_f.get(f, ()):
-                    before_tids.add(tid)
+                for tid, _, _, cls_id in self._raw_tracks_by_f.get(f, ()):
+                    if win_cls is None or cls_id == win_cls:
+                        before_tids.add(tid)
 
         any_recovered = False
         any_died = False
@@ -385,7 +389,7 @@ class MaskFallbackResolver:
             for f in window_frames:
                 if f <= sf:
                     continue
-                present = any(tid == st for tid, _, _ in self._raw_tracks_by_f.get(f, ()))
+                present = any(tid == st for tid, _, _, _ in self._raw_tracks_by_f.get(f, ()))
                 if not present:
                     missing_mid = True
                 elif missing_mid:
@@ -398,8 +402,13 @@ class MaskFallbackResolver:
         if cfg.include_fragmentation and any_died:
             nb_first: dict[int, BBox] = {}
             for f in window_frames:
-                for tid, bbox, _ in self._raw_tracks_by_f.get(f, ()):
-                    if tid not in before_tids and tid not in seeds and tid not in nb_first:
+                for tid, bbox, _, cls_id in self._raw_tracks_by_f.get(f, ()):
+                    if (
+                        (win_cls is None or cls_id == win_cls)
+                        and tid not in before_tids
+                        and tid not in seeds
+                        and tid not in nb_first
+                    ):
                         nb_first[tid] = bbox
             nb_boxes = list(nb_first.values()) + [
                 b for tid, b in alive_exit.items() if tid not in before_tids and tid not in seeds
@@ -525,13 +534,17 @@ class MaskFallbackResolver:
             if not valid_seeds:
                 continue
             raw_tids_f = [r[0] for r in rows_f]
+            raw_cls_f = {r[0]: r[3] for r in rows_f}
             raw_to_col = {rt: ci for ci, rt in enumerate(raw_tids_f)}
             raw_to_cur = {rt: self.resolve_id(vid_f, rt) for rt in raw_tids_f}
 
             score_mat = np.zeros((len(valid_seeds), len(rows_f)), dtype=np.float64)
             cont_mat = np.zeros((len(valid_seeds), len(rows_f)), dtype=np.float64)
             for ri, st in enumerate(valid_seeds):
+                st_cls = self._track_class.get(st)
                 for ot, comb, cont, _biou in f_rec[st][1]:
+                    if st_cls is not None and raw_cls_f.get(ot) != st_cls:
+                        continue
                     ci = raw_to_col.get(ot)
                     if ci is not None:
                         score_mat[ri, ci] = comb
@@ -637,6 +650,19 @@ class MaskFallbackResolver:
         # win.end_frame and all later frames use suffix_perm directly (zero end_frame flicker).
         in_window_maps: dict[int, dict[int, int]] = {}
         if cfg.apply_in_window:
+            # For relinks (newborn fragmented track k -> dead seed v), also cover in-window frames
+            # where k appeared after v vanished even if mask affinity dipped on emergence.
+            relink_last_dst_frame: dict[int, int] = {}
+            if relink_pairs:
+                relink_dsts = {v for _, v in relink_pairs}
+                for vid_f in window_frames:
+                    if vid_f >= win.end_frame:
+                        continue
+                    for rt, _, _, _ in self._raw_tracks_by_f.get(vid_f, ()):
+                        cur_id = self.resolve_id(vid_f, rt)
+                        if cur_id in relink_dsts:
+                            relink_last_dst_frame[cur_id] = vid_f
+
             for vid_f in window_frames:
                 if vid_f >= win.end_frame:
                     continue
@@ -647,6 +673,18 @@ class MaskFallbackResolver:
                         tgt = seed_raw_to_cur[st]
                         if perm.get(ex_cur) == tgt:
                             cur_to_tgt[ex_cur] = tgt
+                if relink_pairs:
+                    cur_ids_f = {
+                        self.resolve_id(vid_f, rt)
+                        for rt, _, _, _ in self._raw_tracks_by_f.get(vid_f, ())
+                    }
+                    for src_cur, dst_cur in relink_pairs:
+                        if (
+                            src_cur in cur_ids_f
+                            and dst_cur not in cur_ids_f
+                            and vid_f > relink_last_dst_frame.get(dst_cur, -1)
+                        ):
+                            cur_to_tgt[src_cur] = dst_cur
                 if cur_to_tgt:
                     in_window_maps[vid_f] = _close_bijective_frame_map(cur_to_tgt, perm)
 
@@ -688,8 +726,14 @@ class MaskFallbackResolver:
         self._frames_rgb[frame_idx] = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
         self._seen_frame_order.append(frame_idx)
 
-        raw_rows: list[tuple[int, BBox, float]] = [
-            (int(t.track_id), tuple(float(v) for v in t.bbox), float(t.confidence)) for t in tracks
+        raw_rows: list[tuple[int, BBox, float, int]] = [
+            (
+                int(t.track_id),
+                tuple(float(v) for v in t.bbox),
+                float(t.confidence),
+                int(t.class_id),
+            )
+            for t in tracks
         ]
         self._raw_tracks_by_f[frame_idx] = raw_rows
         if raw_rows:
@@ -697,11 +741,12 @@ class MaskFallbackResolver:
             if max_raw >= self._next_fresh_id - 10_000:
                 self._next_fresh_id = max(self._next_fresh_id, max_raw + FRESH_ID_OFFSET)
 
-        active_boxes = {tid: box for tid, box, _ in raw_rows}
-        tids = [tid for tid, _, _ in raw_rows]
+        active_boxes = {tid: box for tid, box, _, _ in raw_rows}
+        active_classes = {tid: cls_id for tid, _, _, cls_id in raw_rows}
+        tids = [tid for tid, _, _, _ in raw_rows]
         active_set = set(tids)
 
-        # Pairwise active IoU on current frame
+        # Pairwise active IoU on current frame (same-class only; never swap IDs across classes)
         track_max_iou: dict[int, float] = {t: 0.0 for t in tids}
         trig_pairs: list[tuple[int, int, str, float]] = []
         if len(tids) >= 2:
@@ -709,9 +754,16 @@ class MaskFallbackResolver:
             iou_m = compute_iou_matrix(arr, arr)
             np.fill_diagonal(iou_m, 0.0)
             for i, tid in enumerate(tids):
-                track_max_iou[tid] = float(iou_m[i].max())
+                same_cls_ious = [
+                    float(iou_m[i, j])
+                    for j, other_tid in enumerate(tids)
+                    if j != i and active_classes[other_tid] == active_classes[tid]
+                ]
+                track_max_iou[tid] = max(same_cls_ious, default=0.0)
             for i in range(len(tids)):
                 for j in range(i + 1, len(tids)):
+                    if active_classes[tids[i]] != active_classes[tids[j]]:
+                        continue
                     v = float(iou_m[i, j])
                     if (
                         v >= cfg.iou_overlap_thresh
@@ -720,9 +772,10 @@ class MaskFallbackResolver:
                     ):
                         trig_pairs.append((tids[i], tids[j], "overlap", v))
 
-        # Update age, confidence, and clean-seed snapshots
-        for tid, box, conf in raw_rows:
+        # Update age, confidence, class, and clean-seed snapshots
+        for tid, box, conf, cls_id in raw_rows:
             self._track_age[tid] += 1
+            self._track_class[tid] = cls_id
             self._track_last_step[tid] = step_idx
             if conf > self._track_max_conf[tid]:
                 self._track_max_conf[tid] = conf
@@ -730,7 +783,7 @@ class MaskFallbackResolver:
                 self._last_clean[tid] = (frame_idx, box)
             self._last_seen[tid] = (frame_idx, box)
 
-        # Detect tracks that just vanished while covered by an overlapping active track (lost_occl).
+        # Detect tracks that just vanished while covered by an overlapping same-class active track (lost_occl).
         # Use 1-step constant-velocity extrapolation when available so fast crossings match at frame t.
         just_lost = [t for t in self._prev_active if t not in active_set]
         if just_lost and tids:
@@ -755,7 +808,13 @@ class MaskFallbackResolver:
             for li, ltid in enumerate(just_lost):
                 if not self._eligible(ltid):
                     continue
-                aj = int(np.argmax(ioa_m[li]))
+                lcls = self._track_class.get(ltid)
+                same_cols = [
+                    aj for aj, atid in enumerate(tids) if active_classes[atid] == lcls
+                ]
+                if not same_cols:
+                    continue
+                aj = max(same_cols, key=lambda c: float(ioa_m[li, c]))
                 val = float(ioa_m[li, aj])
                 atid = tids[aj]
                 if val >= cfg.occlusion_ioa_thresh and self._eligible(atid):
@@ -765,6 +824,7 @@ class MaskFallbackResolver:
         matched_wins: set[int] = set()
         trig_pairs.sort(key=lambda x: x[3], reverse=True)
         for ta, tb, rsn, sev in trig_pairs:
+            pair_cls = self._track_class.get(ta)
             pkey = (min(ta, tb), max(ta, tb))
             if step_idx - self._pair_last_closed.get(pkey, -999) < cfg.cooldown_frames:
                 continue
@@ -775,9 +835,11 @@ class MaskFallbackResolver:
                     break
             if target_wi is None:
                 for wi, wobj in enumerate(self._open_windows):
-                    if (ta in wobj["tracks"] or tb in wobj["tracks"]) and len(
-                        wobj["tracks"] | {ta, tb}
-                    ) <= cfg.max_cluster_tracks:
+                    if (
+                        wobj.get("class_id") == pair_cls
+                        and (ta in wobj["tracks"] or tb in wobj["tracks"])
+                        and len(wobj["tracks"] | {ta, tb}) <= cfg.max_cluster_tracks
+                    ):
                         target_wi = wi
                         break
             if target_wi is not None:
@@ -809,6 +871,7 @@ class MaskFallbackResolver:
                         - (len(self._seen_frame_order) - 1 - self._seen_frame_order.index(start_f)),
                         "trig": frame_idx,
                         "tracks": {ta, tb},
+                        "class_id": pair_cls,
                         "seeds": seeds,
                         "clean_streak": 0,
                         "reason": rsn,
@@ -893,6 +956,7 @@ class MaskFallbackResolver:
                 self._track_last_step.pop(tid, None)
                 self._track_age.pop(tid, None)
                 self._track_max_conf.pop(tid, None)
+                self._track_class.pop(tid, None)
                 self._last_clean.pop(tid, None)
                 self._last_seen.pop(tid, None)
             cd_cutoff = step_idx - max(cfg.cooldown_frames * 2, 32)
@@ -900,7 +964,7 @@ class MaskFallbackResolver:
                 self._pair_last_closed.pop(pkey, None)
 
         # Apply committed canonical IDs to live tracks for this frame in O(1)
-        for tr, (raw_tid, _, _) in zip(tracks, raw_rows, strict=True):
+        for tr, (raw_tid, _, _, _) in zip(tracks, raw_rows, strict=True):
             tr.track_id = self.resolve_id(frame_idx, raw_tid)
 
         return events

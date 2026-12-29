@@ -91,7 +91,7 @@ export function drawPrivacyBackdrop(ctx, { mode, video, latestFrame, width, heig
   ctx.drawImage(latestFrame, 0, 0, width, height);
 
   const boxes = [...rawDets, ...tracks, ...coasting]
-    .filter(o => o && o.box)
+    .filter(o => o && o.box && (!o.label || String(o.label).trim().toLowerCase() === 'person'))
     .map(o => expandBox(o.box, width, height))
     // Each box repaints from the original frame, so the strongest mask has to come last.
     .sort((a, b) => personScale(a.xmax - a.xmin, a.ymax - a.ymin) - personScale(b.xmax - b.xmin, b.ymax - b.ymin));

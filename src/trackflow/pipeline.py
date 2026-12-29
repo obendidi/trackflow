@@ -812,11 +812,8 @@ class TrackflowPipeline:
         tracked = time.perf_counter()
         if floorplan is not None:
             for tr in tracks:
-                if record_floorplan:
-                    tr.world_xy, tr.zone = floorplan.observe(tr.track_id, tr.foot_point, dt_s=dt)
-                else:
-                    tr.world_xy = floorplan.project(tr.foot_point)
-                    tr.zone = floorplan.locate_zone(tr.world_xy)
+                tr.world_xy = floorplan.project(tr.foot_point)
+                tr.zone = floorplan.locate_zone(tr.world_xy)
         raw_tracker_events = list(getattr(tracker, "last_events", ()))
         if id_offset > 0 and raw_tracker_events:
             events: list[dict[str, Any]] = []
@@ -832,11 +829,20 @@ class TrackflowPipeline:
         if counter is not None:
             # Raw tracker IDs: a Re-ID merge would join a track to a point from before it left.
             events.extend(counter.update(tracks, timestamp))
+        card_events: list[dict[str, Any]] = []
         if cards is not None:
             for ev in mask_events:
                 for src_id, dst_id in ev.get("relink_pairs", ()):
                     cards.reconcile_relink(int(src_id), int(dst_id))
-            events.extend(cards.update(idx, timestamp, frame, tracks, frame_dt_s=dt))
+            card_events = cards.update(idx, timestamp, frame, tracks, frame_dt_s=dt)
+            events.extend(card_events)
+        if floorplan is not None and record_floorplan:
+            for ev in card_events:
+                if ev.get("type") == "reid_cross_exit_merge":
+                    floorplan.relabel_track(int(ev["raw_track_id"]), int(ev["canonical_track_id"]))
+            for tr in tracks:
+                if tr.world_xy is not None:
+                    floorplan.record(tr.track_id, tr.world_xy, tr.zone, dt_s=dt)
         return (
             FrameResult(
                 frame_idx=idx,
@@ -895,6 +901,8 @@ class TrackflowPipeline:
         frame_dts: dict[int, float],
         raw_events: list[dict[str, Any]],
         *,
+        event_raw_tids: list[int] | None = None,
+        card_pass1_tids: list[int] | None = None,
         tracker: Tracker,
         card_index: TrackCardIndex,
         floorplan: FloorplanHomography | None,
@@ -912,6 +920,8 @@ class TrackflowPipeline:
     ]:
         """Run offline post-processing and recompute floorplan, line counts, cards, and events."""
         raw_tids = [int(r["track_id"]) for r in pp_records]
+        ev_tids = raw_tids if event_raw_tids is None else event_raw_tids
+        card_tids = raw_tids if card_pass1_tids is None else card_pass1_tids
         raw_frames = [int(r["frame_idx"]) for r in pp_records]
         emb_dense, emb_valid = _pack_postprocess_embeddings(pp_embs)
 
@@ -966,7 +976,7 @@ class TrackflowPipeline:
                     rec["zone"] = zone
 
         final_events = _remap_tracker_events(
-            raw_events, final_records, pp_res.source_row_indices, raw_tids, raw_frames
+            raw_events, final_records, pp_res.source_row_indices, ev_tids, raw_frames
         )
         for ev in pp_res.reid_merge_events:
             ev_frame = int(ev["frame_idx"])
@@ -1016,7 +1026,7 @@ class TrackflowPipeline:
         card_index.rebuild_from_postprocess(
             final_records,
             pp_res.source_row_indices,
-            raw_tids,
+            card_tids,
             frame_dts=frame_dts,
             reid_merges=pp_res.reid_merges,
         )
@@ -2057,6 +2067,8 @@ class TrackflowPipeline:
             )
             pp_records: list[dict[str, Any]] = []
             pp_embs: list[np.ndarray | None] = []
+            pp_raw_tracker_tids: list[int] = []
+            pp_pass1_card_tids: list[int] = []
             pp_seen_counts: dict[int, int] = {}
             pp_cmc_by_frame: dict[int, np.ndarray] = {}
             pp_frame_indices: list[int] = []
@@ -2176,6 +2188,8 @@ class TrackflowPipeline:
                                     rec["_raw_track_id"] = raw_tid
                                 pp_records.append(rec)
                                 pp_embs.append(emb)
+                                pp_raw_tracker_tids.append(raw_tid)
+                                pp_pass1_card_tids.append(int(tr.track_id))
                                 if display:
                                     fx, fy = tr.foot_point
                                     trail = trails[tr.track_id]
@@ -2326,6 +2340,8 @@ class TrackflowPipeline:
                     pp_frame_times,
                     pp_frame_dts,
                     all_events,
+                    event_raw_tids=pp_raw_tracker_tids,
+                    card_pass1_tids=pp_pass1_card_tids,
                     tracker=tracker,
                     card_index=card_index,
                     floorplan=floorplan,
@@ -2335,6 +2351,24 @@ class TrackflowPipeline:
                     width=width,
                     height=height,
                 )
+                if self.anonymize_mode == "none" and card_index.crops_dir is not None:
+                    missing_thumbs: dict[int, list[Any]] = defaultdict(list)
+                    for card in card_index.cards.values():
+                        if card.thumbnail_relpath is None:
+                            missing_thumbs[card.best_frame].append(card)
+                    if missing_thumbs:
+                        max_needed = max(missing_thumbs) + 1
+                        thumb_iter, _, _, _, _ = _iter_frames(
+                            source, max_frames=min(seen_frames, max_needed), fps=src_fps
+                        )
+                        try:
+                            for f_i, _ts, f_bgr in thumb_iter:
+                                cards_on_f = missing_thumbs.get(f_i)
+                                if cards_on_f:
+                                    for card in cards_on_f:
+                                        card_index._save_crop(card, _crop(f_bgr, card.best_bbox))
+                        finally:
+                            thumb_iter.close()
                 observations = len(final_records)
                 if paths:
                     for rec in final_records:

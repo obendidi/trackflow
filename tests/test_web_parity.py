@@ -386,3 +386,28 @@ def test_browser_privacy_masks_are_as_strong_as_python() -> None:
         assert cut == pytest.approx(privacy._head_height(w, h, cut_off=True), abs=1)
     radii = [int(f[5:-3]) for f in data["filters"]]
     assert radii == sorted(radii) and radii[-1] > 100
+
+
+@pytest.mark.skipif(node is None, reason="Node.js not installed")
+def test_web_detector_handles_coco_aliases_and_nan_logits() -> None:
+    js_code = r"""
+import { postprocessDetr } from './web/detector.js';
+const aliasOut = postprocessDetr({
+  logits: new Float32Array([-5, 5, -5]),
+  logitsDims: [1, 1, 3],
+  boxes: new Float32Array([0.5, 0.5, 0.2, 0.4]),
+  id2label: { 0: 'person', 1: 'motorbike', 2: 'car' },
+  width: 640, height: 480, mode: 'sigmoid', threshold: 0.45,
+  allowedLabels: new Set(['motorcycle']),
+});
+const nanOut = postprocessDetr({
+  logits: new Float32Array([5, NaN, -5]),
+  logitsDims: [1, 1, 3],
+  boxes: new Float32Array([0.5, 0.5, 0.2, 0.4]),
+  id2label: { 0: 'person', 1: 'motorbike', 2: 'car' },
+  width: 640, height: 480, mode: 'sigmoid', threshold: 0.45,
+});
+console.log(JSON.stringify({ aliasCount: aliasOut.length, nanCount: nanOut.length }));
+"""
+    res = subprocess.run([node, "--input-type=module", "-e", js_code], capture_output=True, text=True, check=True)
+    assert json.loads(res.stdout) == {"aliasCount": 1, "nanCount": 0}

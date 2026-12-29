@@ -731,7 +731,9 @@ class ByteTracker:
             a, b = tracked[int(p)], lost[int(q)]
             if a.class_id != b.class_id:
                 continue
-            if (self._frame_id - a.start_frame) > (self._frame_id - b.start_frame):
+            # Never delete an already-confirmed active track that matched this frame; only drop
+            # the overlapping lost track, or a newly-spawned unconfirmed duplicate under an older one.
+            if a.is_activated or (self._frame_id - a.start_frame) > (self._frame_id - b.start_frame):
                 drop.add(b.uid)
             else:
                 drop.add(a.uid)
@@ -992,9 +994,12 @@ class BotSortTracker(ByteTracker):
         if self._native is not None:
             self.last_cmc_warp = None
             warp: np.ndarray | None = None
-            if self._cmc is not None and frame_bgr is not None:
-                warp = self._cmc.estimate(frame_bgr, _boxes(detections))
-                self.last_cmc_warp = warp
+            if self._cmc is not None:
+                if frame_bgr is None:
+                    self._cmc = SparseOpticalFlowCMC(drop_foreground_flow=False)
+                else:
+                    warp = self._cmc.estimate(frame_bgr, _boxes(detections))
+                    self.last_cmc_warp = warp
             outputs, events = self._native.update(detections, self.iou_buffer, warp)
             self.last_events = events
             return outputs
@@ -1031,7 +1036,10 @@ class BotSortTracker(ByteTracker):
 
     def _apply_cmc(self, frame_bgr: np.ndarray | None) -> None:
         self.last_cmc_warp = None
-        if self._cmc is None or frame_bgr is None:
+        if self._cmc is None:
+            return
+        if frame_bgr is None:
+            self._cmc = SparseOpticalFlowCMC(drop_foreground_flow=False)
             return
         # Estimate on every frame (even with no tracks) so the reference frame never goes stale.
         warp = self._cmc.estimate(frame_bgr, self._frame_boxes)

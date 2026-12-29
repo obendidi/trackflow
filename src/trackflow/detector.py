@@ -458,6 +458,7 @@ def postprocess_detr_outputs(
     max_detections: int = 300,
     nms_iou: float = 0.65,
     softmax: bool = False,
+    min_box_size: float = 2.0,
 ) -> list[Detection]:
     """Convert DETR/RT-DETR/D-FINE/RF-DETR raw logits + normalized cxcywh boxes into Detections."""
     native = native_module()
@@ -472,6 +473,7 @@ def postprocess_detr_outputs(
             max_detections,
             nms_iou,
             softmax,
+            min_box_size,
         )
     # Squeeze batch dimension [1, N, C] -> [N, C]
     if logits.ndim == 3:
@@ -529,7 +531,7 @@ def postprocess_detr_outputs(
         x2 = float(np.clip(x2, 0.0, orig_w))
         y2 = float(np.clip(y2, 0.0, orig_h))
 
-        if x2 - x1 < 2.0 or y2 - y1 < 2.0:
+        if x2 - x1 < min_box_size or y2 - y1 < min_box_size:
             continue
 
         detections.append(
@@ -770,6 +772,7 @@ class OnnxDetrDetector:
         tensor = self.preprocess(image)
         logits, pred_boxes = self.session.run(self.raw_outputs, {self.input_name: tensor})
 
+        min_box_size = 2.0 if placement is None else min(2.0 * placement[2], 2.0 * placement[3])
         detections = postprocess_detr_outputs(
             logits=np.asarray(logits, dtype=np.float32),
             pred_boxes=np.asarray(pred_boxes, dtype=np.float32),
@@ -778,6 +781,7 @@ class OnnxDetrDetector:
             threshold=cutoff,
             allowed_classes=self.allowed_classes,
             softmax=self.softmax,
+            min_box_size=min_box_size,
         )
         if placement is None:
             return detections

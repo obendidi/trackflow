@@ -701,3 +701,123 @@ def test_mask_fallback_validation_and_sam2_adapter_mocked(monkeypatch: pytest.Mo
     assert out[0][1].shape == (256, 256) and out[0][1].dtype == np.bool_
 
 
+def test_mask_fallback_never_swaps_different_classes() -> None:
+    class _SwapProp:
+        def propagate_window(self, frames_rgb, seeds, wh):
+            w, h = wh
+            sids = sorted(seeds)
+            out = {}
+            for lf in range(len(frames_rgb)):
+                fm = {}
+                for st in sids:
+                    m = np.zeros((h, w), dtype=bool)
+                    other = sids[1] if st == sids[0] else sids[0]
+                    x1, y1, x2, y2 = [int(v) for v in (seeds[st][1] if lf == seeds[st][0] else seeds[other][1])]
+                    m[y1:y2, x1:x2] = True
+                    fm[st] = m
+                out[lf] = fm
+            return out
+
+    resolver = MaskFallbackResolver(
+        _SwapProp(),
+        MaskFallbackConfig(min_track_age=2, require_lifecycle_event=False, clean_exit_frames=2),
+    )
+    blank = np.zeros((200, 300, 3), dtype=np.uint8)
+    for f in range(10):
+        tracks = [
+            Track(1, (85, 50, 135, 150) if 4 <= f < 7 else (20, 50, 70, 150), 0.9, 0, "person"),
+            Track(2, (88, 50, 138, 150) if 4 <= f < 7 else (150, 50, 200, 150), 0.9, 2, "car"),
+        ]
+        assert resolver.observe(f, blank, tracks) == []
+        assert [(t.track_id, t.class_name) for t in tracks] == [(1, "person"), (2, "car")]
+    assert resolver.stats.windows_detected == 0
+
+
+@pytest.mark.parametrize("postprocess", [False, True])
+def test_mask_fallback_relink_leaves_no_orphan_export_ids(
+    tmp_path: Path, postprocess: bool
+) -> None:
+    frames = []
+    for f in range(14):
+        img = np.zeros((200, 320, 3), dtype=np.uint8)
+        rx, bx = 20 + f * 15, 200 - f * 10
+        img[40:160, max(0, rx) : min(320, rx + 40)] = (10, 10, 230)
+        img[40:160, max(0, bx) : min(320, bx + 40)] = (230, 10, 10)
+        frames.append(img)
+
+    seq = tmp_path / f"seq_{postprocess}"
+    seq.mkdir()
+    for i, img in enumerate(frames):
+        cv2.imwrite(str(seq / f"{i:04d}.png"), img)
+
+    class _FragTracker:
+        track_buffer = 30
+
+        def __init__(self) -> None:
+            self.f = 0
+            self.last_events: list[dict] = []
+
+        def update(self, detections, frame_bgr=None):
+            f = self.f
+            self.f += 1
+            rx, bx = float(20 + f * 15), float(200 - f * 10)
+            self.last_events = []
+            if f < 7:
+                return [
+                    Track(1, (rx, 40, rx + 40, 160), 0.9, 0, "person"),
+                    Track(2, (bx, 40, bx + 40, 160), 0.9, 0, "person"),
+                ]
+            if f == 7:
+                return [Track(2, (bx, 40, bx + 40, 160), 0.9, 0, "person")]
+            return [
+                Track(5, (rx, 40, rx + 40, 160), 0.9, 0, "person"),
+                Track(2, (bx, 40, bx + 40, 160), 0.9, 0, "person"),
+            ]
+
+    class _PartialRelinkProp:
+        def propagate_window(self, frames_rgb, seeds, wh):
+            w, h = wh
+            seed_is_red = {}
+            for sid, (lf, box) in seeds.items():
+                x1, y1, x2, y2 = [int(v) for v in box]
+                patch = frames_rgb[lf][y1:y2, x1:x2]
+                seed_is_red[sid] = float(patch[:, :, 0].mean()) > float(patch[:, :, 2].mean())
+            out = {}
+            n = len(frames_rgb)
+            for lf, rgb in enumerate(frames_rgb):
+                out[lf] = {
+                    sid: (
+                        np.zeros((h, w), dtype=bool)
+                        if (is_red and lf == n - 3)
+                        else (
+                            (rgb[:, :, 0] > 150) & (rgb[:, :, 2] < 50)
+                            if is_red
+                            else (rgb[:, :, 2] > 150) & (rgb[:, :, 0] < 50)
+                        )
+                    )
+                    for sid, is_red in seed_is_red.items()
+                }
+            return out
+
+    class _NoopDet:
+        def detect(self, frame_bgr):
+            return []
+
+    pipe = TrackflowPipeline(
+        detector=_NoopDet(),
+        tracker_factory=_FragTracker,
+        mask_propagator=_PartialRelinkProp(),
+        mask_fallback_config=MaskFallbackConfig(
+            min_track_age=3, include_fragmentation=True, clean_exit_frames=2, confirm_frames=2
+        ),
+        postprocess=postprocess,
+    )
+    summary = pipe.run(seq, output_dir=tmp_path / f"out_{postprocess}", save_video=False, exports=["jsonl"])
+    rows = [json.loads(line) for line in Path(summary.output_files["jsonl"]).read_text().splitlines()]
+    cards = json.loads(Path(summary.output_files["track_cards"]).read_text())["cards"]
+    assert summary.mask_fallback is not None and summary.mask_fallback["relinks"] == 1
+    assert sorted({r["track_id"] for r in rows}) == [1, 2]
+    assert sorted(c["track_id"] for c in cards) == [1, 2]
+
+
+

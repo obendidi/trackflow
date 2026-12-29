@@ -11,6 +11,20 @@
 // Models trained with a softmax over classes plus a trailing "no-object" class.
 const SOFTMAX_MODEL_TYPES = new Set(['detr', 'yolos', 'table-transformer']);
 
+const COCO_ALIASES = {
+  motorbike: 'motorcycle',
+  aeroplane: 'airplane',
+  sofa: 'couch',
+  pottedplant: 'potted plant',
+  diningtable: 'dining table',
+  tvmonitor: 'tv',
+};
+
+function classKey(name) {
+  const key = String(name).trim().toLowerCase();
+  return COCO_ALIASES[key] ?? key;
+}
+
 export function scoringModeFor(modelType) {
   return SOFTMAX_MODEL_TYPES.has(modelType) ? 'softmax' : 'sigmoid';
 }
@@ -113,13 +127,26 @@ export function postprocessDetr({
   allowedLabels = null,
   nmsIou = 0.65,
   maxDetections = 300,
+  minBoxSize = 2,
 }) {
   const numClasses = logitsDims[logitsDims.length - 1];
   const numQueries = logitsDims[logitsDims.length - 2];
   const cands = [];
+  const normalizedAllowed = allowedLabels
+    ? new Set(Array.from(allowedLabels, lbl => classKey(lbl)))
+    : null;
 
   for (let q = 0; q < numQueries; q++) {
     const row = q * numClasses;
+    let hasNaN = false;
+    for (let c = 0; c < numClasses; c++) {
+      if (Number.isNaN(logits[row + c])) {
+        hasNaN = true;
+        break;
+      }
+    }
+    if (hasNaN) continue;
+
     let best = 0;
     const foregroundClasses = mode === 'softmax' ? numClasses - 1 : numClasses;
     for (let c = 1; c < foregroundClasses; c++) if (logits[row + c] > logits[row + best]) best = c;
@@ -141,7 +168,13 @@ export function postprocessDetr({
   const dets = [];
   for (const { q, classId, score } of cands) {
     const label = String(id2label?.[classId] ?? id2label?.[String(classId)] ?? classId);
-    if (allowedLabels && !allowedLabels.has(label.toLowerCase())) continue;
+    if (
+      normalizedAllowed &&
+      !normalizedAllowed.has(label.toLowerCase()) &&
+      !normalizedAllowed.has(classKey(label))
+    ) {
+      continue;
+    }
 
     const [cx, cy, w, h] = [boxes[q * 4], boxes[q * 4 + 1], boxes[q * 4 + 2], boxes[q * 4 + 3]];
     if (![cx, cy, w, h].every(Number.isFinite)) continue;
@@ -160,7 +193,7 @@ export function postprocessDetr({
       xmax: Math.min(Math.max(x2, 0), width),
       ymax: Math.min(Math.max(y2, 0), height),
     };
-    if (box.xmax - box.xmin < 2 || box.ymax - box.ymin < 2) continue;
+    if (box.xmax - box.xmin < minBoxSize || box.ymax - box.ymin < minBoxSize) continue;
     dets.push({ box, score, classId, label });
   }
   return nmsClassAware(dets, nmsIou).slice(0, maxDetections);
